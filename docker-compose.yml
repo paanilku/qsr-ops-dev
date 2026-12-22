@@ -1,0 +1,58 @@
+name: qsr_ops_dev
+
+services:
+  db:
+    image: postgres:16-alpine
+    container_name: qsr_ops_dev_db
+    restart: unless-stopped
+    environment:
+      POSTGRES_DB: ${POSTGRES_DB:-qsr_ops_dev}
+      POSTGRES_USER: ${POSTGRES_USER:-qsr_ops_user}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?POSTGRES_PASSWORD is required}
+    volumes:
+      - qsr_ops_dev_pgdata:/var/lib/postgresql/data
+    networks:
+      - qsr_ops_dev_net
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER:-qsr_ops_user} -d ${POSTGRES_DB:-qsr_ops_dev}"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+      start_period: 10s
+
+  app:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    container_name: qsr_ops_dev_app
+    restart: unless-stopped
+    depends_on:
+      db:
+        condition: service_healthy
+    ports:
+      - "127.0.0.1:3011:3000"
+    environment:
+      NODE_ENV: ${NODE_ENV:-development}
+      PORT: 3000
+      DATABASE_URL: postgres://${POSTGRES_USER:-qsr_ops_user}:${POSTGRES_PASSWORD:?POSTGRES_PASSWORD is required}@db:5432/${POSTGRES_DB:-qsr_ops_dev}
+      SESSION_SECRET: ${SESSION_SECRET:?SESSION_SECRET is required}
+      SETUP_BOOTSTRAP_SECRET: ${SETUP_BOOTSTRAP_SECRET:?SETUP_BOOTSTRAP_SECRET is required}
+      COOKIE_SECURE: ${COOKIE_SECURE:-false}
+      TRUST_PROXY: ${TRUST_PROXY:-false}
+    networks:
+      - qsr_ops_dev_net
+    healthcheck:
+      test: ["CMD-SHELL", "node -e \"fetch('http://127.0.0.1:3000/health').then(r => process.exit(r.ok ? 0 : 1)).catch(() => process.exit(1))\""]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 20s
+
+volumes:
+  qsr_ops_dev_pgdata:
+    name: qsr_ops_dev_pgdata
+
+networks:
+  qsr_ops_dev_net:
+    name: qsr_ops_dev_net
+    driver: bridge

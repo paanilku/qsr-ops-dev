@@ -1,0 +1,117 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <meta name="csrf-token" content="{{csrfToken}}">
+  <title>{{title}}</title>
+  <link rel="stylesheet" href="/css/tokens.css">
+  <link rel="stylesheet" href="/css/components.css">
+  <link rel="stylesheet" href="/css/layout.css">
+</head>
+<body>
+  <div class="auth-shell">
+    <main class="auth-card">
+      <div style="margin-bottom:24px;">
+        <span class="badge badge-info">First-Time Setup</span>
+        <h1 style="margin:8px 0 4px;font-size:var(--text-2xl);">Initialize QSR Operations</h1>
+        <p style="margin:0;color:var(--text-secondary);font-size:var(--text-sm);">
+          Create your initial organization and owner account. Public setup closes permanently after completion.
+        </p>
+      </div>
+
+      <div id="setup-error" class="error-state" style="display:none;margin-bottom:16px;padding:12px;text-align:left;"></div>
+
+      <form id="setup-form">
+        <div class="form-group">
+          <label class="form-label" for="bootstrapSecret">Bootstrap Secret</label>
+          <input id="bootstrapSecret" type="password" class="input mono" required autocomplete="off">
+          <span class="form-hint">One-time secret configured in your server environment.</span>
+        </div>
+
+        <div class="form-group">
+          <label class="form-label" for="orgName">Organization Name</label>
+          <input id="orgName" type="text" class="input" required placeholder="e.g. Acme Hospitality Group">
+        </div>
+
+        <div class="form-group">
+          <label class="form-label" for="timezone">Organization Timezone</label>
+          <select id="timezone" class="select">
+            <option value="America/New_York">America/New_York (Eastern)</option>
+            <option value="America/Chicago">America/Chicago (Central)</option>
+            <option value="America/Denver">America/Denver (Mountain)</option>
+            <option value="America/Los_Angeles">America/Los_Angeles (Pacific)</option>
+            <option value="UTC">UTC</option>
+          </select>
+        </div>
+
+        <div style="display:grid;grid-template-columns:1fr 1fr 90px;gap:12px;">
+          <div class="form-group">
+            <label class="form-label" for="firstName">First Name</label>
+            <input id="firstName" type="text" class="input" required>
+          </div>
+          <div class="form-group">
+            <label class="form-label" for="lastName">Last Name</label>
+            <input id="lastName" type="text" class="input" required>
+          </div>
+          <div class="form-group">
+            <label class="form-label" for="initials">Initials</label>
+            <input id="initials" type="text" class="input mono" maxlength="6" required>
+          </div>
+        </div>
+
+        <div class="form-group">
+          <label class="form-label" for="email">Owner Email</label>
+          <input id="email" type="email" class="input" required autocomplete="email">
+        </div>
+
+        <div class="form-group">
+          <label class="form-label" for="password">Strong Password</label>
+          <input id="password" type="password" class="input" required minlength="12" autocomplete="new-password">
+          <span class="form-hint">Minimum 12 characters with uppercase, lowercase, number, and symbol.</span>
+        </div>
+
+        <div class="form-group">
+          <label class="form-label" for="pin">4-Digit Staff PIN</label>
+          <input id="pin" type="password" inputmode="numeric" pattern="\d{4}" maxlength="4" class="input mono" required>
+          <span class="form-hint">Used on registered kitchen tablets only.</span>
+        </div>
+
+        <button type="submit" id="setup-submit" class="btn btn-primary" style="width:100%;">Complete Initial Setup</button>
+      </form>
+    </main>
+  </div>
+  <script src="/js/app.js"></script>
+  <script>
+    document.getElementById('setup-form').addEventListener('submit', async (e) => {
+      e.preventDefault();
+      const errBox = document.getElementById('setup-error');
+      const btn = document.getElementById('setup-submit');
+      errBox.style.display = 'none';
+      btn.disabled = true;
+
+      try {
+        const res = await window.QSROps.apiFetch('/api/setup', {
+          method: 'POST',
+          body: JSON.stringify({
+            bootstrapSecret: document.getElementById('bootstrapSecret').value,
+            orgName: document.getElementById('orgName').value,
+            timezone: document.getElementById('timezone').value,
+            firstName: document.getElementById('firstName').value,
+            lastName: document.getElementById('lastName').value,
+            initials: document.getElementById('initials').value,
+            email: document.getElementById('email').value,
+            password: document.getElementById('password').value,
+            pin: document.getElementById('pin').value,
+          }),
+        });
+        window.location.href = res.redirect || '/dashboard';
+      } catch (err) {
+        errBox.textContent = err.message;
+        errBox.style.display = 'block';
+        btn.disabled = false;
+      }
+    });
+  </script>
+</body>
+</html>

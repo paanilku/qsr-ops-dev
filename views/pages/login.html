@@ -1,0 +1,63 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <meta name="csrf-token" content="{{csrfToken}}">
+  <title>{{title}}</title>
+  <link rel="stylesheet" href="/css/tokens.css">
+  <link rel="stylesheet" href="/css/components.css">
+  <link rel="stylesheet" href="/css/layout.css">
+</head>
+<body>
+  <div class="auth-shell">
+    <main class="auth-card">
+      <div style="margin-bottom:24px;">
+        <h1 style="margin:0 0 4px;font-size:var(--text-2xl);">Sign In to QSR Operations</h1>
+        <p style="margin:0;color:var(--text-secondary);font-size:var(--text-sm);">
+          Enter your account email and password.
+        </p>
+      </div>
+
+      <div id="login-error" class="error-state" style="display:none;margin-bottom:16px;padding:12px;text-align:left;"></div>
+
+      <form id="login-form">
+        <div class="form-group">
+          <label class="form-label" for="email">Email</label>
+          <input id="email" type="email" class="input" required autocomplete="email">
+        </div>
+        <div class="form-group">
+          <label class="form-label" for="password">Password</label>
+          <input id="password" type="password" class="input" required autocomplete="current-password">
+        </div>
+        <button type="submit" id="login-submit" class="btn btn-primary" style="width:100%;">Sign In</button>
+      </form>
+    </main>
+  </div>
+  <script src="/js/app.js"></script>
+  <script>
+    document.getElementById('login-form').addEventListener('submit', async (e) => {
+      e.preventDefault();
+      const errBox = document.getElementById('login-error');
+      const btn = document.getElementById('login-submit');
+      errBox.style.display = 'none';
+      btn.disabled = true;
+
+      try {
+        const res = await window.QSROps.apiFetch('/api/auth/login', {
+          method: 'POST',
+          body: JSON.stringify({
+            email: document.getElementById('email').value,
+            password: document.getElementById('password').value,
+          }),
+        });
+        window.location.href = res.redirect || '/dashboard';
+      } catch (err) {
+        errBox.textContent = err.message;
+        errBox.style.display = 'block';
+        btn.disabled = false;
+      }
+    });
+  </script>
+</body>
+</html>

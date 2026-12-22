@@ -1,0 +1,334 @@
+'use strict';
+
+const config = require('../config/env');
+const { getPool } = require('../db/pool');
+const { verifyPin, validatePinFormat } = require('../services/cryptoService');
+const { recordAuditEvent } = require('../services/auditService');
+
+/**
+ * Loads the authenticated user's session and active organization/location context.
+ */
+async function loadAuthContext(req, res, next) {
+  req.auth = null;
+  res.locals.auth = null;
+
+  if (!req.session || !req.session.userId) {
+    return next();
+  }
+
+  try {
+    const pool = getPool();
+    const { rows: userRows } = await pool.query(
+      `SELECT id, email, first_name, last_name, initials, is_active
+       FROM users
+       WHERE id = $1 AND is_active = TRUE`,
+      [req.session.userId]
+    );
+
+    if (userRows.length === 0) {
+      req.session.destroy(() => {});
+      return next();
+    }
+
+    const user = userRows[0];
+
+    const { rows: memberships } = await pool.query(
+      `SELECT om.organization_id, om.role_key, o.name AS organization_name, o.slug, o.timezone
+       FROM organization_memberships om
+       JOIN organizations o ON o.id = om.organization_id
+       WHERE om.user_id = $1 AND om.is_active = TRUE AND o.is_active = TRUE
+       ORDER BY o.created_at ASC`,
+      [user.id]
+    );
+
+    let activeOrg = null;
+    if (memberships.length > 0) {
+      activeOrg =
+        memberships.find((m) => m.organization_id === req.session.activeOrgId) ||
+        memberships[0];
+      req.session.activeOrgId = activeOrg.organization_id;
+    }
+
+    let activeLocation = null;
+    let locations = [];
+    if (activeOrg) {
+      if (activeOrg.role_key === 'owner') {
+        const { rows } = await pool.query(
+          `SELECT id, store_name, store_number, brand_tag, timezone, is_active, 'owner' AS role_key
+           FROM locations
+           WHERE organization_id = $1 AND is_active = TRUE
+           ORDER BY store_name ASC`,
+          [activeOrg.organization_id]
+        );
+        locations = rows;
+      } else {
+        const { rows } = await pool.query(
+          `SELECT l.id, l.store_name, l.store_number, l.brand_tag, l.timezone, l.is_active, sla.role_key
+           FROM locations l
+           JOIN staff_location_assignments sla ON sla.location_id = l.id
+           JOIN staff s ON s.id = sla.staff_id
+           WHERE s.user_id = $1 AND l.organization_id = $2 AND l.is_active = TRUE AND sla.is_active = TRUE
+           ORDER BY l.store_name ASC`,
+          [user.id, activeOrg.organization_id]
+        );
+        locations = rows;
+      }
+
+      if (locations.length > 0) {
+        activeLocation =
+          locations.find((l) => l.id === req.session.activeLocationId) || locations[0];
+        req.session.activeLocationId = activeLocation.id;
+      }
+    }
+
+    req.auth = {
+      user,
+      memberships,
+      activeOrg,
+      locations,
+      activeLocation,
+      authMethod: req.session.authMethod || 'password',
+      deviceId: req.session.deviceId || null,
+    };
+    res.locals.auth = req.auth;
+    return next();
+  } catch (err) {
+    return next(err);
+  }
+}
+
+function requireAuth(req, res, next) {
+  if (!req.auth || !req.auth.user) {
+    if (req.path.startsWith('/api/')) {
+      return res.status(401).json({ error: 'Authentication required.' });
+    }
+    return res.redirect('/login');
+  }
+  return next();
+}
+
+/**
+ * Centralized Owner-only guard.
+ * Rejects PIN-based sessions from remote administrative actions.
+ */
+function requireOwner() {
+  return (req, res, next) => {
+    if (!req.auth || !req.auth.user || !req.auth.activeOrg) {
+      return res.status(401).json({ error: 'Authentication required.' });
+    }
+    if (req.auth.authMethod === 'pin') {
+      return res.status(403).json({
+        error: 'Four-digit PINs cannot authorize administrative actions.',
+      });
+    }
+    if (req.auth.activeOrg.role_key !== 'owner') {
+      return res.status(403).json({ error: 'Owner authorization required.' });
+    }
+    return next();
+  };
+}
+
+/**
+ * Centralized role guard for active organization or active location.
+ */
+function requireRole(allowedRoles) {
+  const allowed = new Set(allowedRoles);
+  return (req, res, next) => {
+    if (!req.auth || !req.auth.activeOrg) {
+      return res.status(401).json({ error: 'Authentication required.' });
+    }
+    const orgRole = req.auth.activeOrg.role_key;
+    const locRole = req.auth.activeLocation ? req.auth.activeLocation.role_key : null;
+
+    if (allowed.has(orgRole) || (locRole && allowed.has(locRole))) {
+      return next();
+    }
+    return res.status(403).json({ error: 'Insufficient role permissions.' });
+  };
+}
+
+/**
+ * Enforces strict organization isolation on requests specifying orgId.
+ */
+function requireOrgAccess(paramName = 'orgId') {
+  return (req, res, next) => {
+    if (!req.auth || !req.auth.activeOrg) {
+      return res.status(401).json({ error: 'Authentication required.' });
+    }
+    const requestedOrgId =
+      req.params[paramName] || req.body?.organizationId || req.query?.organizationId;
+    if (!requestedOrgId) {
+      return next();
+    }
+    const hasMembership = req.auth.memberships.some(
+      (m) => m.organization_id === requestedOrgId
+    );
+    if (!hasMembership) {
+      return res.status(403).json({ error: 'Cross-organization access denied.' });
+    }
+    return next();
+  };
+}
+
+/**
+ * Enforces strict location access within the active organization.
+ */
+function requireLocationAccess(paramName = 'locationId') {
+  return (req, res, next) => {
+    if (!req.auth || !req.auth.activeOrg) {
+      return res.status(401).json({ error: 'Authentication required.' });
+    }
+    const requestedLocId =
+      req.params[paramName] || req.body?.locationId || req.query?.locationId;
+    if (!requestedLocId) {
+      return next();
+    }
+    const hasLocation = req.auth.locations.some((l) => l.id === requestedLocId);
+    if (!hasLocation) {
+      return res.status(403).json({ error: 'Location access denied.' });
+    }
+    return next();
+  };
+}
+
+/**
+ * Centralized PIN verification service with rate limiting, lockout, device binding, and audit logging.
+ */
+async function authPin({ organizationId, locationId, staffId, pin, deviceId }) {
+  const pool = getPool();
+  const pinCheck = validatePinFormat(pin);
+  if (!pinCheck.valid) {
+    return { ok: false, status: 400, error: pinCheck.reason };
+  }
+
+  if (!organizationId || !locationId || !staffId || !deviceId) {
+    return {
+      ok: false,
+      status: 400,
+      error: 'organizationId, locationId, staffId, and deviceId are required for PIN authentication.',
+    };
+  }
+
+  // 1. Verify device binding (device must be active and bound to org + location)
+  const { rows: deviceRows } = await pool.query(
+    `SELECT id, status FROM devices
+     WHERE id = $1 AND organization_id = $2 AND location_id = $3`,
+    [deviceId, organizationId, locationId]
+  );
+  if (deviceRows.length === 0 || deviceRows[0].status !== 'active') {
+    await recordAuditEvent(pool, {
+      organizationId,
+      locationId,
+      targetTable: 'devices',
+      targetRecordId: deviceId,
+      actionType: 'PIN_AUTH_DEVICE_REJECTED',
+      actorStaffId: staffId,
+      reason: 'Unregistered or revoked device attempted PIN auth.',
+    });
+    return { ok: false, status: 403, error: 'Device is not active or not bound to this location.' };
+  }
+
+  // 2. Check rate limit / lockout
+  const rateKey = `pin:${organizationId}:${staffId}`;
+  const { rows: rateRows } = await pool.query(
+    'SELECT attempts, locked_until FROM auth_rate_limits WHERE rate_key = $1',
+    [rateKey]
+  );
+  const rate = rateRows[0];
+  if (rate && rate.locked_until && new Date(rate.locked_until) > new Date()) {
+    return {
+      ok: false,
+      status: 429,
+      error: 'PIN temporarily locked due to too many failed attempts. Try again later.',
+      lockedUntil: rate.locked_until,
+    };
+  }
+
+  // 3. Verify staff membership and PIN hash
+  const { rows: staffRows } = await pool.query(
+    `SELECT s.id, s.first_name, s.last_name, s.initials, s.pin_hash, sla.role_key
+     FROM staff s
+     JOIN staff_location_assignments sla ON sla.staff_id = s.id
+     WHERE s.id = $1 AND s.organization_id = $2 AND s.is_active = TRUE
+       AND sla.location_id = $3 AND sla.is_active = TRUE`,
+    [staffId, organizationId, locationId]
+  );
+
+  if (staffRows.length === 0 || !staffRows[0].pin_hash) {
+    return { ok: false, status: 401, error: 'Invalid staff PIN.' };
+  }
+
+  const staff = staffRows[0];
+  const matched = await verifyPin(pin, staff.pin_hash);
+
+  if (!matched) {
+    const prevAttempts = rate && (!rate.locked_until || new Date(rate.locked_until) <= new Date())
+      ? rate.attempts
+      : 0;
+    const nextAttempts = prevAttempts + 1;
+    const lockedUntil =
+      nextAttempts >= config.pinMaxAttempts
+        ? new Date(Date.now() + config.pinLockoutMinutes * 60 * 1000)
+        : null;
+
+    await pool.query(
+      `INSERT INTO auth_rate_limits (rate_key, attempts, locked_until, updated_at)
+       VALUES ($1, $2, $3, NOW())
+       ON CONFLICT (rate_key) DO UPDATE
+       SET attempts = EXCLUDED.attempts, locked_until = EXCLUDED.locked_until, updated_at = NOW()`,
+      [rateKey, nextAttempts, lockedUntil]
+    );
+
+    await recordAuditEvent(pool, {
+      organizationId,
+      locationId,
+      targetTable: 'staff',
+      targetRecordId: staff.id,
+      actionType: lockedUntil ? 'PIN_LOCKED_OUT' : 'PIN_AUTH_FAILED',
+      actorStaffId: staff.id,
+      reason: `Failed PIN attempt ${nextAttempts}/${config.pinMaxAttempts}`,
+    });
+
+    if (lockedUntil) {
+      return {
+        ok: false,
+        status: 429,
+        error: 'PIN temporarily locked due to too many failed attempts.',
+        lockedUntil,
+      };
+    }
+    return { ok: false, status: 401, error: 'Invalid staff PIN.' };
+  }
+
+  // Clear rate limit on success
+  await pool.query('DELETE FROM auth_rate_limits WHERE rate_key = $1', [rateKey]);
+  await recordAuditEvent(pool, {
+    organizationId,
+    locationId,
+    targetTable: 'staff',
+    targetRecordId: staff.id,
+    actionType: 'PIN_AUTH_SUCCESS',
+    actorStaffId: staff.id,
+  });
+
+  return {
+    ok: true,
+    staff: {
+      id: staff.id,
+      firstName: staff.first_name,
+      lastName: staff.last_name,
+      initials: staff.initials,
+      roleKey: staff.role_key,
+    },
+  };
+}
+
+module.exports = {
+  loadAuthContext,
+  requireAuth,
+  requireOwner,
+  requireRole,
+  requireOrgAccess,
+  requireLocationAccess,
+  authPin,
+};
