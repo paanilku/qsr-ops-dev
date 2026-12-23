@@ -51,8 +51,12 @@ function renderAppShell({ title, csrfToken, auth, activeNav, contentHtml }) {
   const navItems = [
     { key: 'dashboard', href: '/dashboard', label: 'Dashboard', roles: ['owner', 'gm', 'lead', 'staff', 'viewer'] },
     { key: 'manager', href: '/manager', label: 'Manager View', roles: ['owner', 'gm', 'lead'] },
+    { key: 'haccp', href: '/haccp', label: 'Temperature Logs', roles: ['owner', 'gm', 'lead', 'staff', 'viewer'] },
+    { key: 'corrective-actions', href: '/corrective-actions', label: 'Corrective Actions', roles: ['owner', 'gm', 'lead', 'viewer'] },
+    { key: 'content-groups', href: '/content-groups', label: 'Content Groups', roles: ['owner', 'gm'] },
     { key: 'locations', href: '/locations', label: 'Locations', roles: ['owner'] },
     { key: 'staff', href: '/staff', label: 'Staff & PINs', roles: ['owner', 'gm'] },
+    { key: 'modules', href: '/settings/modules', label: 'Settings > Modules', roles: ['owner'] },
     { key: 'roles', href: '/roles', label: 'Roles & Permissions', roles: ['owner', 'gm'] },
     { key: 'kitchen', href: '/kitchen', label: 'Kitchen Tablet', roles: ['owner', 'gm', 'lead', 'staff'] },
   ];

@@ -38,3 +38,10 @@ Do not duplicate these implementations across modules:
 - **Typography**: `Inter` for UI/headings; `JetBrains Mono` with `tabular-nums` for temperatures, timestamps, PINs, IDs, and counts.
 - **Sizing**: Minimum `16px` body text; minimum `44px x 44px` touch targets (`56px` on kitchen tablets).
 - **Geometry**: `8px` radius on buttons/inputs, `12px–16px` on cards/modals, subtle shadows only.
+
+## Milestone 2 Operational Core Contracts
+
+- **Module Enforcement**: All module-specific submission routes MUST use `requireModuleEnabled(moduleKey)` from `src/services/moduleService.js`.
+- **Template Immutability**: Never mutate a published `template_versions` row; create a new version via `createNewTemplateVersion()`.
+- **Owner Amendments & Voids**: Never hard-delete `log_entries` or `corrective_actions`. Use `amendLogEntry()` and `voidLogEntry()` in `src/services/haccpService.js` guarded by `requireOwner()`.
+- **Strict CSP**: Never use inline `onclick=` attributes; use delegated event listeners in external `/public/js/*.js` files.

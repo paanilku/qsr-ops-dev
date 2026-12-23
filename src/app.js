@@ -15,6 +15,9 @@ const { renderBaseLayout, escapeHtml } = require('./utils/viewEngine');
 const setupRoutes = require('./routes/setupRoutes');
 const authRoutes = require('./routes/authRoutes');
 const orgRoutes = require('./routes/orgRoutes');
+const moduleRoutes = require('./routes/moduleRoutes');
+const contentRoutes = require('./routes/contentRoutes');
+const haccpRoutes = require('./routes/haccpRoutes');
 const viewRoutes = require('./routes/viewRoutes');
 
 function createApp({ sessionStore } = {}) {
@@ -88,6 +91,9 @@ function createApp({ sessionStore } = {}) {
   app.use(setupRoutes);
   app.use(authRoutes);
   app.use(orgRoutes);
+  app.use(moduleRoutes);
+  app.use(contentRoutes);
+  app.use(haccpRoutes);
   app.use(viewRoutes);
 
   // 404 Handler
