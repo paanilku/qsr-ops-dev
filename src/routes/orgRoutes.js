@@ -263,7 +263,7 @@ router.post('/api/staff', requireAuth, requireRole(['owner', 'gm']), async (req,
       return res.status(400).json({ error: 'First name, last name, and initials are required.' });
     }
 
-    const validRoles = new Set(['owner', 'gm', 'lead', 'staff', 'viewer']);
+    const validRoles = new Set(['owner', 'gm', 'lead', 'staff', 'inspector', 'viewer']);
     const actorIsOwner = req.auth.activeOrg.role_key === 'owner';
 
     for (const a of assignments) {
@@ -524,7 +524,7 @@ router.put('/api/staff/:staffId/assignments', requireAuth, requireOwner(), async
       return res.status(400).json({ error: 'assignments must be an array.' });
     }
 
-    const validRoles = new Set(['owner', 'gm', 'lead', 'staff', 'viewer']);
+    const validRoles = new Set(['owner', 'gm', 'lead', 'staff', 'inspector', 'viewer']);
     for (const a of assignments) {
       if (!a.locationId || !validRoles.has(a.roleKey)) {
         return res.status(400).json({ error: 'Each assignment requires a valid locationId and roleKey.' });

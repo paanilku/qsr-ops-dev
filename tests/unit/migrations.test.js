@@ -15,6 +15,7 @@ test('SQL migrations exist in ordered sequence', () => {
     '003_audit_immutability.sql',
     '004_milestone2_operational_core.sql',
     '005_milestone3_devices_offline.sql',
+    '006_milestone4_reporting_permissions.sql',
   ]);
 });
 
@@ -63,4 +64,23 @@ test('003_audit_immutability.sql protects entry_audit_log from UPDATE and DELETE
   const sql = fs.readFileSync(path.join(MIGRATIONS_DIR, '003_audit_immutability.sql'), 'utf8');
   assert.match(sql, /BEFORE UPDATE ON entry_audit_log/);
   assert.match(sql, /BEFORE DELETE ON entry_audit_log/);
+});
+
+test('006_milestone4_reporting_permissions.sql is additive, seeds inspector & gm audit.view, and adds indexes', () => {
+  const sql = fs.readFileSync(path.join(MIGRATIONS_DIR, '006_milestone4_reporting_permissions.sql'), 'utf8');
+  assert.doesNotMatch(sql, /\bDROP\b/i);
+  assert.doesNotMatch(sql, /\bTRUNCATE\b/i);
+  assert.doesNotMatch(sql, /\bDELETE\b/i);
+  assert.match(sql, /'inspector'/);
+  for (const perm of ['location.view', 'logs.view', 'reports.view', 'reports.export', 'audit.view']) {
+    assert.match(sql, new RegExp(`\\('inspector',\\s*'${perm}'\\)`));
+  }
+  assert.doesNotMatch(sql, /\('inspector',\s*'logs\.amend'\)/);
+  assert.doesNotMatch(sql, /\('inspector',\s*'logs\.void'\)/);
+  assert.doesNotMatch(sql, /\('inspector',\s*'staff\.manage'\)/);
+  assert.doesNotMatch(sql, /\('inspector',\s*'devices\.manage'\)/);
+  assert.match(sql, /\('gm',\s*'audit\.view'\)/);
+  assert.match(sql, /UPDATE modules SET is_implemented = TRUE WHERE module_key = 'inspector_pdf'/);
+  assert.match(sql, /CREATE INDEX IF NOT EXISTS idx_log_entries_org_loc_received/);
+  assert.match(sql, /CREATE INDEX IF NOT EXISTS idx_audit_org_ts/);
 });

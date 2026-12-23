@@ -35,11 +35,12 @@ function createMockPool() {
       { module_key: 'inspector_pdf', display_name: 'Inspector PDF & CSV', description: 'Reports', default_enabled: true, is_implemented: false, dependencies: [], offline_compatible: false },
     ],
     roles: [
-      { key: 'owner', display_name: 'Owner', description: 'Full org control', hierarchy_level: 100, permissions: ['org.manage', 'logs.void', 'logs.amend'] },
-      { key: 'gm', display_name: 'General Manager', description: 'Location ops', hierarchy_level: 80, permissions: ['location.view', 'staff.manage'] },
-      { key: 'lead', display_name: 'Shift Lead', description: 'Shift supervision', hierarchy_level: 60, permissions: ['location.view', 'logs.submit'] },
-      { key: 'staff', display_name: 'Staff', description: 'Operational tasks', hierarchy_level: 40, permissions: ['location.view', 'logs.submit'] },
-      { key: 'viewer', display_name: 'Viewer', description: 'Read-only', hierarchy_level: 20, permissions: ['location.view'] },
+      { key: 'owner', display_name: 'Owner', description: 'Full org control', hierarchy_level: 100, permissions: ['org.manage', 'org.create', 'location.manage', 'location.view', 'staff.manage', 'staff.pin.reset', 'roles.view', 'devices.manage', 'modules.configure', 'templates.manage', 'logs.submit', 'logs.view', 'logs.amend', 'logs.void', 'corrective.manage', 'reports.view', 'reports.export', 'audit.view'] },
+      { key: 'gm', display_name: 'General Manager', description: 'Location ops', hierarchy_level: 80, permissions: ['location.view', 'staff.manage', 'staff.pin.reset', 'logs.submit', 'logs.view', 'corrective.manage', 'reports.view', 'reports.export', 'audit.view'] },
+      { key: 'lead', display_name: 'Shift Lead', description: 'Shift supervision', hierarchy_level: 60, permissions: ['location.view', 'logs.submit', 'logs.view', 'corrective.manage'] },
+      { key: 'staff', display_name: 'Staff', description: 'Operational tasks', hierarchy_level: 40, permissions: ['location.view', 'logs.submit', 'logs.view', 'corrective.manage'] },
+      { key: 'inspector', display_name: 'Inspector', description: 'Read-only compliance inspection', hierarchy_level: 30, permissions: ['location.view', 'logs.view', 'reports.view', 'reports.export', 'audit.view'] },
+      { key: 'viewer', display_name: 'Viewer', description: 'Read-only', hierarchy_level: 20, permissions: ['location.view', 'logs.view', 'reports.view'] },
     ],
   };
 
@@ -143,6 +144,8 @@ function createMockPool() {
         target_table: params[3],
         target_record_id: params[4],
         action_type: params[5],
+        actor_user_id: params[8] || null,
+        actor_staff_id: params[9] || null,
         reason: params[10],
         server_timestamp: new Date(),
       };
@@ -538,7 +541,7 @@ function createMockPool() {
       return { rows };
     }
 
-    if (s.includes('FROM log_entry_revisions ler')) {
+    if (s.includes('FROM log_entry_revisions ler') && !s.includes('FROM log_entries le')) {
       const revs = state.logRevisions
         .filter((r) => r.log_entry_id === params[0])
         .map((r) => ({ ...r, created_at: new Date(), actor_name: 'Owner User' }));
@@ -556,6 +559,175 @@ function createMockPool() {
     if (s.includes('SELECT id FROM locations WHERE id = $1 AND organization_id = $2')) {
       const l = state.locations.find((x) => x.id === params[0] && x.organization_id === params[1]);
       return { rows: l ? [{ id: l.id }] : [] };
+    }
+
+    if (s.includes('COUNT(*)::int AS total_readings') && s.includes('FROM log_entries le')) {
+      const orgId = params[0];
+      const locIds = new Set(params[1] || []);
+      const start = new Date(params[2]);
+      const end = new Date(params[3]);
+      const staffFilter = params[4];
+      const modFilter = params[5];
+      const filtered = state.logEntries.filter(
+        (le) =>
+          le.organization_id === orgId &&
+          locIds.has(le.location_id) &&
+          new Date(le.server_received_at) >= start &&
+          new Date(le.server_received_at) <= end &&
+          (!staffFilter || le.staff_id === staffFilter) &&
+          (!modFilter || le.module_key === modFilter)
+      );
+      const active = filtered.filter((le) => le.status !== 'voided');
+      return {
+        rows: [
+          {
+            total_readings: filtered.length,
+            active_readings: active.length,
+            pass_count: active.filter((le) => le.result_status === 'PASS').length,
+            out_of_range_count: active.filter((le) => le.result_status === 'OUT_OF_RANGE').length,
+            voided_count: filtered.filter((le) => le.status === 'voided').length,
+            amended_count: filtered.filter((le) => le.status === 'amended').length,
+            records_with_amendment_history: filtered.filter((le) =>
+              state.logRevisions.some((r) => r.log_entry_id === le.id)
+            ).length,
+          },
+        ],
+      };
+    }
+
+    if (s.includes('AS open_ca') && s.includes('FROM corrective_actions ca')) {
+      const orgId = params[0];
+      const locIds = new Set(params[1] || []);
+      const filtered = state.correctiveActions.filter(
+        (ca) => ca.organization_id === orgId && locIds.has(ca.location_id)
+      );
+      return {
+        rows: [
+          {
+            open_ca: filtered.filter((ca) => ['OPEN', 'IN_PROGRESS', 'ESCALATED'].includes(String(ca.status).toUpperCase())).length,
+            resolved_ca: filtered.filter((ca) => ['RESOLVED', 'CLOSED'].includes(String(ca.status).toUpperCase())).length,
+          },
+        ],
+      };
+    }
+
+    if (s.includes('le.id AS log_entry_id') && s.includes('FROM log_entries le')) {
+      const orgId = params[0];
+      const locIds = new Set(params[1] || []);
+      const limit = params[8] || 50;
+      const offset = params[9] || 0;
+      const rows = state.logEntries
+        .filter((le) => le.organization_id === orgId && locIds.has(le.location_id))
+        .slice(offset, offset + limit)
+        .map((le) => {
+          const rev1 = state.logRevisions.find((r) => r.log_entry_id === le.id && r.revision_number === 1);
+          const loc = state.locations.find((l) => l.id === le.location_id);
+          const st = state.staff.find((x) => x.id === le.staff_id);
+          return {
+            log_entry_id: le.id,
+            organization_id: le.organization_id,
+            location_id: le.location_id,
+            location_name: loc?.store_name || '',
+            store_number: loc?.store_number || '',
+            location_timezone: loc?.timezone || 'UTC',
+            template_name: le.task_type,
+            template_version: 1,
+            staff_name: st ? `${st.first_name} ${st.last_name}` : 'Unknown',
+            staff_initials: st?.initials || null,
+            device_id: le.device_id || null,
+            original_reading: rev1 ? rev1.previous_values.reading_value : le.reading_value,
+            original_unit: rev1 ? rev1.previous_values.measurement_unit : le.measurement_unit,
+            current_reading: le.reading_value,
+            current_unit: le.measurement_unit,
+            canonical_celsius: le.canonical_reading,
+            result_status: le.result_status,
+            record_status: le.status,
+            is_amended: le.status === 'amended' || state.logRevisions.some((r) => r.log_entry_id === le.id),
+            amendment_count: state.logRevisions.filter((r) => r.log_entry_id === le.id).length,
+            latest_amendment_reason:
+              state.logRevisions
+                .filter((r) => r.log_entry_id === le.id)
+                .sort((a, b) => (b.revision_number || 0) - (a.revision_number || 0))[0]?.reason || null,
+            is_voided: le.status === 'voided',
+            device_captured_at: le.device_captured_at,
+            server_received_at: le.server_received_at,
+            is_offline_sync: Boolean(le.sync_operation_id),
+            sync_operation_id: le.sync_operation_id || null,
+          };
+        });
+      return { rows };
+    }
+
+    if (s.includes('ca.id AS corrective_action_id') && s.includes('FROM corrective_actions ca')) {
+      const orgId = params[0];
+      const locIds = new Set(params[1] || []);
+      const rows = state.correctiveActions
+        .filter((ca) => ca.organization_id === orgId && locIds.has(ca.location_id))
+        .map((ca) => {
+          const loc = state.locations.find((l) => l.id === ca.location_id);
+          const st = state.staff.find((x) => x.id === ca.staff_id);
+          return {
+            corrective_action_id: ca.id,
+            log_entry_id: ca.log_entry_id,
+            location_id: ca.location_id,
+            location_name: loc?.store_name || '',
+            store_number: loc?.store_number || '',
+            location_timezone: loc?.timezone || 'UTC',
+            employee_name: st ? `${st.first_name} ${st.last_name}` : 'Unknown',
+            employee_initials: st?.initials || null,
+            action_type: ca.action_type,
+            action_taken: ca.action_taken,
+            current_status: ca.status,
+            follow_up_required: ca.follow_up_required,
+            follow_up_due_at: ca.follow_up_due_at || null,
+            resolution_notes: ca.resolution_notes || null,
+            created_at: ca.created_at,
+            resolved_at: ca.resolved_at || null,
+            history_count: state.caHistory.filter((h) => h.corrective_action_id === ca.id).length,
+          };
+        });
+      return { rows };
+    }
+
+    if (s.includes('eal.id AS audit_event_id') && s.includes('FROM entry_audit_log eal')) {
+      const orgId = params[0];
+      const locIds = new Set(params[1] || []);
+      const rows = state.auditLog
+        .filter((a) => a.organization_id === orgId && (!a.location_id || locIds.has(a.location_id)))
+        .map((a) => {
+          const loc = a.location_id ? state.locations.find((l) => l.id === a.location_id) : null;
+          const user = a.actor_user_id ? state.users.find((u) => u.id === a.actor_user_id) : null;
+          const st = a.actor_staff_id ? state.staff.find((x) => x.id === a.actor_staff_id) : null;
+          return {
+            audit_event_id: a.id,
+            organization_id: a.organization_id,
+            location_id: a.location_id,
+            location_name: loc?.store_name || null,
+            store_number: loc?.store_number || null,
+            location_timezone: loc?.timezone || 'UTC',
+            module_key: a.module_key,
+            action_type: a.action_type,
+            target_table: a.target_table,
+            target_record_id: a.target_record_id,
+            actor_user_id: a.actor_user_id || null,
+            actor_staff_id: a.actor_staff_id || null,
+            actor_user_name: user ? `${user.first_name} ${user.last_name}` : null,
+            actor_user_initials: user?.initials || null,
+            actor_staff_name: st ? `${st.first_name} ${st.last_name}` : null,
+            actor_staff_initials: st?.initials || null,
+            reason: a.reason,
+            original_values: a.original_values || null,
+            new_values: a.new_values || null,
+            server_timestamp: a.server_timestamp,
+          };
+        });
+      return { rows };
+    }
+
+    if (s.includes('SELECT 1 FROM role_permissions WHERE role_key = $1 AND permission_key = $2')) {
+      const role = state.roles.find((r) => r.key === params[0]);
+      const has = role && role.permissions.includes(params[1]);
+      return { rows: has ? [{ '?column?': 1 }] : [] };
     }
 
     if (s.includes('FROM roles r LEFT JOIN role_permissions')) {

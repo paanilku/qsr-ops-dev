@@ -31,7 +31,24 @@ test('Live PostgreSQL: migrations, audit immutability, offline sync integrity, i
       '003_audit_immutability.sql',
       '004_milestone2_operational_core.sql',
       '005_milestone3_devices_offline.sql',
+      '006_milestone4_reporting_permissions.sql',
     ]);
+
+    // Verify Inspector role, GM audit.view, and inspector_pdf module in live PostgreSQL
+    const inspPerms = (await pool.query(
+      `SELECT permission_key FROM role_permissions WHERE role_key = 'inspector' ORDER BY permission_key`
+    )).rows.map((r) => r.permission_key);
+    assert.deepEqual(inspPerms, ['audit.view', 'location.view', 'logs.view', 'reports.export', 'reports.view']);
+
+    const gmAudit = (await pool.query(
+      `SELECT 1 FROM role_permissions WHERE role_key = 'gm' AND permission_key = 'audit.view'`
+    )).rows;
+    assert.equal(gmAudit.length, 1);
+
+    const inspMod = (await pool.query(
+      `SELECT is_implemented FROM modules WHERE module_key = 'inspector_pdf'`
+    )).rows;
+    assert.equal(inspMod[0].is_implemented, true);
 
     // 1. Verify entry_audit_log rejects UPDATE and DELETE at DB trigger level
     const { rows: inserted } = await pool.query(

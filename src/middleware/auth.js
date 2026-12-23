@@ -67,7 +67,7 @@ async function loadAuthContext(req, res, next) {
            FROM locations l
            JOIN staff_location_assignments sla ON sla.location_id = l.id
            JOIN staff s ON s.id = sla.staff_id
-           WHERE s.user_id = $1 AND l.organization_id = $2 AND l.is_active = TRUE AND sla.is_active = TRUE
+           WHERE s.user_id = $1 AND l.organization_id = $2 AND l.is_active = TRUE AND sla.is_active = TRUE AND s.is_active = TRUE
            ORDER BY l.store_name ASC`,
           [user.id, activeOrg.organization_id]
         );
@@ -155,6 +155,81 @@ function requireRole(allowedRoles) {
       return next();
     }
     return res.status(403).json({ error: 'Insufficient role permissions.' });
+  };
+}
+
+/**
+ * Resolves the authorized location IDs for the current user within their active organization.
+ * - Owner: all active locations in active organization (or specific requestedLocationId if valid).
+ * - GM / Inspector / Viewer / Lead / Staff: strictly assigned active locations only.
+ */
+function resolveAuthorizedLocationIds(req, requestedLocationId = null) {
+  if (!req.auth || !req.auth.activeOrg) {
+    throw Object.assign(new Error('Authentication required.'), { status: 401 });
+  }
+  const authorizedIds = (req.auth.locations || []).map((l) => l.id);
+  if (requestedLocationId) {
+    if (!authorizedIds.includes(requestedLocationId)) {
+      throw Object.assign(new Error('Location access denied.'), { status: 403 });
+    }
+    return [requestedLocationId];
+  }
+  return authorizedIds;
+}
+
+/**
+ * Centralized server-side permission guard backed by roles & role_permissions.
+ * Rejects unauthenticated requests (401), PIN-only sessions (403),
+ * cross-organization requests (403), and unauthorized locations/permissions (403).
+ */
+function requirePermission(permissionKey) {
+  return async (req, res, next) => {
+    try {
+      if (!req.auth || !req.auth.user || !req.auth.activeOrg) {
+        return res.status(401).json({ error: 'Authentication required.' });
+      }
+      if (req.auth.authMethod === 'pin') {
+        return res.status(403).json({
+          error: 'Four-digit PINs cannot authorize reporting or administrative actions.',
+        });
+      }
+
+      const orgId = req.auth.activeOrg.organization_id;
+      const requestedOrgId =
+        req.params?.orgId || req.body?.organizationId || req.query?.organizationId;
+      if (requestedOrgId && requestedOrgId !== orgId) {
+        return res.status(403).json({ error: 'Cross-organization access denied.' });
+      }
+
+      const requestedLocId =
+        req.params?.locationId || req.body?.locationId || req.query?.locationId;
+      let effectiveRole = req.auth.activeOrg.role_key;
+
+      if (requestedLocId) {
+        const loc = (req.auth.locations || []).find((l) => l.id === requestedLocId);
+        if (!loc) {
+          return res.status(403).json({ error: 'Location access denied.' });
+        }
+        if (effectiveRole !== 'owner') {
+          effectiveRole = loc.role_key;
+        }
+      }
+
+      const pool = getPool();
+      const { rows } = await pool.query(
+        'SELECT 1 FROM role_permissions WHERE role_key = $1 AND permission_key = $2',
+        [effectiveRole, permissionKey]
+      );
+      if (rows.length === 0) {
+        return res.status(403).json({ error: `Permission "${permissionKey}" required.` });
+      }
+
+      req.authorizedLocationIds = resolveAuthorizedLocationIds(req, requestedLocId || null);
+      return next();
+    } catch (err) {
+      if (err.status) return res.status(err.status).json({ error: err.message });
+      return next(err);
+    }
   };
 }
 
@@ -486,6 +561,8 @@ module.exports = {
   requireAuth,
   requireOwner,
   requireRole,
+  requirePermission,
+  resolveAuthorizedLocationIds,
   requireOrgAccess,
   requireLocationAccess,
   authPin,

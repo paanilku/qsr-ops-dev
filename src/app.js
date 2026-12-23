@@ -20,6 +20,7 @@ const contentRoutes = require('./routes/contentRoutes');
 const haccpRoutes = require('./routes/haccpRoutes');
 const { router: deviceRoutes } = require('./routes/deviceRoutes');
 const syncRoutes = require('./routes/syncRoutes');
+const reportRoutes = require('./routes/reportRoutes');
 const viewRoutes = require('./routes/viewRoutes');
 
 function createApp({ sessionStore } = {}) {
@@ -99,6 +100,7 @@ function createApp({ sessionStore } = {}) {
   app.use(haccpRoutes);
   app.use(deviceRoutes);
   app.use(syncRoutes);
+  app.use(reportRoutes);
   app.use(viewRoutes);
 
   // 404 Handler

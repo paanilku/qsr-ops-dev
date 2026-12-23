@@ -13,7 +13,7 @@ const { setPool } = require('../../src/db/pool');
 const { createApp } = require('../../src/app');
 const { createMockPool } = require('../helpers/mockPool');
 const { hashPin } = require('../../src/services/cryptoService');
-const { authPin, requireOwner, requireOrgAccess, requireLocationAccess } = require('../../src/middleware/auth');
+const { authPin, requireOwner, requireOrgAccess, requireLocationAccess, requirePermission, resolveAuthorizedLocationIds } = require('../../src/middleware/auth');
 
 function parseCookies(setCookieHeaders) {
   if (!setCookieHeaders) return '';
@@ -213,4 +213,88 @@ test('authPin enforces device binding, rate limiting, and temporary lockout', as
   const blocked = await authPin({ organizationId: orgId, locationId: locId, staffId, pin: '4321', deviceId });
   assert.equal(blocked.ok, false);
   assert.equal(blocked.status, 429);
+});
+
+test('requirePermission & resolveAuthorizedLocationIds enforce RBAC, PIN rejection, and location/org isolation', async () => {
+  const mockPool = createMockPool();
+  setPool(mockPool);
+
+  const runGuard = async (perm, reqOverrides = {}) => {
+    const out = { statusCode: 200, body: null, nextCalled: false };
+    const req = Object.assign({ params: {}, body: {}, query: {} }, reqOverrides);
+    const res = {
+      status(code) { out.statusCode = code; return this; },
+      json(data) { out.body = data; return this; },
+    };
+    await requirePermission(perm)(req, res, () => { out.nextCalled = true; });
+    return { out, req };
+  };
+
+  // Unauthenticated -> 401
+  const unauth = await runGuard('reports.view', { auth: null });
+  assert.equal(unauth.out.statusCode, 401);
+
+  // PIN-only session -> 403
+  const pinOnly = await runGuard('reports.view', {
+    auth: { user: { id: 'u1' }, activeOrg: { organization_id: 'org-1', role_key: 'owner' }, authMethod: 'pin', locations: [{ id: 'loc-1', role_key: 'owner' }] },
+  });
+  assert.equal(pinOnly.out.statusCode, 403);
+
+  // Cross-org -> 403
+  const crossOrg = await runGuard('reports.view', {
+    query: { organizationId: 'org-2' },
+    auth: { user: { id: 'u1' }, activeOrg: { organization_id: 'org-1', role_key: 'owner' }, authMethod: 'password', locations: [{ id: 'loc-1', role_key: 'owner' }] },
+  });
+  assert.equal(crossOrg.out.statusCode, 403);
+
+  // Inspector: allowed reports.view, reports.export, audit.view on assigned location; denied amend/void/staff/devices
+  const inspectorAuth = {
+    user: { id: 'u-insp' },
+    activeOrg: { organization_id: 'org-1', role_key: 'inspector' },
+    authMethod: 'password',
+    locations: [{ id: 'loc-1', role_key: 'inspector' }],
+  };
+  assert.equal((await runGuard('reports.view', { auth: inspectorAuth })).out.nextCalled, true);
+  assert.equal((await runGuard('reports.export', { auth: inspectorAuth })).out.nextCalled, true);
+  assert.equal((await runGuard('audit.view', { auth: inspectorAuth })).out.nextCalled, true);
+  assert.equal((await runGuard('logs.amend', { auth: inspectorAuth })).out.statusCode, 403);
+  assert.equal((await runGuard('logs.void', { auth: inspectorAuth })).out.statusCode, 403);
+  assert.equal((await runGuard('staff.manage', { auth: inspectorAuth })).out.statusCode, 403);
+  assert.equal((await runGuard('devices.manage', { auth: inspectorAuth })).out.statusCode, 403);
+  // Cross-location for Inspector -> 403
+  assert.equal((await runGuard('reports.view', { query: { locationId: 'loc-unassigned' }, auth: inspectorAuth })).out.statusCode, 403);
+
+  // GM: allowed audit.view on assigned location, denied on unassigned location
+  const gmAuth = {
+    user: { id: 'u-gm' },
+    activeOrg: { organization_id: 'org-1', role_key: 'gm' },
+    authMethod: 'password',
+    locations: [{ id: 'loc-1', role_key: 'gm' }],
+  };
+  const gmOk = await runGuard('audit.view', { query: { locationId: 'loc-1' }, auth: gmAuth });
+  assert.equal(gmOk.out.nextCalled, true);
+  assert.deepEqual(gmOk.req.authorizedLocationIds, ['loc-1']);
+  assert.equal((await runGuard('audit.view', { query: { locationId: 'loc-2' }, auth: gmAuth })).out.statusCode, 403);
+
+  // Viewer: allowed reports.view, denied reports.export & audit.view
+  const viewerAuth = {
+    user: { id: 'u-view' },
+    activeOrg: { organization_id: 'org-1', role_key: 'viewer' },
+    authMethod: 'password',
+    locations: [{ id: 'loc-1', role_key: 'viewer' }],
+  };
+  assert.equal((await runGuard('reports.view', { auth: viewerAuth })).out.nextCalled, true);
+  assert.equal((await runGuard('reports.export', { auth: viewerAuth })).out.statusCode, 403);
+  assert.equal((await runGuard('audit.view', { auth: viewerAuth })).out.statusCode, 403);
+
+  // Owner: retains all permissions across all org locations
+  const ownerAuth = {
+    user: { id: 'u-own' },
+    activeOrg: { organization_id: 'org-1', role_key: 'owner' },
+    authMethod: 'password',
+    locations: [{ id: 'loc-1', role_key: 'owner' }, { id: 'loc-2', role_key: 'owner' }],
+  };
+  const ownerRes = await runGuard('logs.void', { auth: ownerAuth });
+  assert.equal(ownerRes.out.nextCalled, true);
+  assert.deepEqual(resolveAuthorizedLocationIds({ auth: ownerAuth }), ['loc-1', 'loc-2']);
 });

@@ -2,7 +2,7 @@
 
 const express = require('express');
 const { isInitialized } = require('../services/setupService');
-const { requireAuth, requireRole } = require('../middleware/auth');
+const { requireAuth, requireRole, requirePermission } = require('../middleware/auth');
 const { renderBaseLayout, renderAppShell, escapeHtml } = require('../utils/viewEngine');
 const { getPool } = require('../db/pool');
 
@@ -16,6 +16,7 @@ router.get('/', async (req, res, next) => {
     const role = req.auth.activeOrg?.role_key;
     if (role === 'owner') return res.redirect('/dashboard');
     if (role === 'gm') return res.redirect('/manager');
+    if (role === 'inspector' || role === 'viewer') return res.redirect('/inspector');
     return res.redirect('/kitchen');
   } catch (err) {
     return next(err);
@@ -878,6 +879,182 @@ router.get('/kitchen/queue', (req, res) => {
     <script src="/js/kitchen-offline.js"></script>
   `;
   res.send(renderBaseLayout({ title: 'Sync Status — QSR Operations', csrfToken: res.locals.csrfToken, bodyHtml }));
+});
+
+router.get('/inspector', requireAuth, requirePermission('reports.view'), async (req, res, next) => {
+  try {
+    const roleKey = req.auth.activeOrg?.role_key || 'viewer';
+    const pool = getPool();
+    const [{ rows: auditPermRows }, { rows: exportPermRows }] = await Promise.all([
+      pool.query('SELECT 1 FROM role_permissions WHERE role_key = $1 AND permission_key = $2', [
+        roleKey,
+        'audit.view',
+      ]),
+      pool.query('SELECT 1 FROM role_permissions WHERE role_key = $1 AND permission_key = $2', [
+        roleKey,
+        'reports.export',
+      ]),
+    ]);
+    const canViewAudit = auditPermRows.length > 0;
+    const canExport = exportPermRows.length > 0;
+    const canListStaff = roleKey === 'owner' || roleKey === 'gm';
+
+    const locOptions = (req.auth.locations || [])
+      .map(
+        (l) =>
+          `<option value="${escapeHtml(l.id)}">${escapeHtml(l.store_name)} (#${escapeHtml(l.store_number)})</option>`
+      )
+      .join('');
+
+    const exportControlsHtml = canExport
+      ? `<div id="insp-export-controls" style="display:flex;gap:8px;flex-wrap:wrap;align-items:center;">
+           <button type="button" id="insp-export-pdf-btn" class="btn btn-primary btn-sm" data-export-kind="pdf">Download PDF</button>
+           <button type="button" id="insp-export-temp-csv-btn" class="btn btn-secondary btn-sm" data-export-kind="csv" data-csv-type="temperatures">Export Temperature CSV</button>
+           <button type="button" id="insp-export-ca-csv-btn" class="btn btn-secondary btn-sm" data-export-kind="csv" data-csv-type="corrective-actions">Export Corrective Actions CSV</button>
+           ${
+             canViewAudit
+               ? '<button type="button" id="insp-export-audit-csv-btn" class="btn btn-secondary btn-sm" data-export-kind="csv" data-csv-type="audit">Export Audit CSV</button>'
+               : ''
+           }
+         </div>`
+      : '';
+
+    const contentHtml = `
+      <div id="inspector-root" data-can-view-audit="${canViewAudit ? 'true' : 'false'}" data-can-export="${canExport ? 'true' : 'false'}" data-can-list-staff="${canListStaff ? 'true' : 'false'}">
+        <div class="page-header">
+          <div>
+            <h1 class="page-title">Inspector Compliance Dashboard</h1>
+            <p style="margin:4px 0 0;color:var(--text-secondary);font-size:var(--text-sm);">
+              Read-only compliance overview. Voided records are excluded from active compliance calculations.
+            </p>
+          </div>
+          <div style="display:flex;gap:8px;flex-wrap:wrap;align-items:center;">
+            <span id="insp-tz-badge" class="badge badge-neutral mono">TZ: ${escapeHtml(req.auth.activeOrg?.timezone || 'UTC')}</span>
+            ${exportControlsHtml}
+          </div>
+        </div>
+
+        <div class="card" style="margin-bottom:20px;">
+          <form id="insp-filters-form" style="display:grid;grid-template-columns:repeat(auto-fit,minmax(170px,1fr));gap:12px;align-items:end;">
+            <div class="form-group" style="margin:0;">
+              <label class="form-label" for="insp-location">Location</label>
+              <select id="insp-location" class="select">
+                <option value="">All Authorized Locations</option>
+                ${locOptions}
+              </select>
+            </div>
+            <div class="form-group" style="margin:0;">
+              <label class="form-label" for="insp-preset">Date Range</label>
+              <select id="insp-preset" class="select">
+                <option value="7">Last 7 days</option>
+                <option value="30" selected>Last 30 days</option>
+                <option value="60">Last 60 days</option>
+                <option value="90">Last 90 days</option>
+                <option value="custom">Custom (Max 90d)</option>
+              </select>
+            </div>
+            <div class="form-group" style="margin:0;">
+              <label class="form-label" for="insp-start">Start Date</label>
+              <input id="insp-start" type="date" class="input mono">
+            </div>
+            <div class="form-group" style="margin:0;">
+              <label class="form-label" for="insp-end">End Date</label>
+              <input id="insp-end" type="date" class="input mono">
+            </div>
+            <div class="form-group" style="margin:0;">
+              <label class="form-label" for="insp-staff">Employee</label>
+              <select id="insp-staff" class="select"><option value="">All Employees</option></select>
+            </div>
+            <div class="form-group" style="margin:0;">
+              <label class="form-label" for="insp-result">Result Status</label>
+              <select id="insp-result" class="select">
+                <option value="">All Results</option>
+                <option value="PASS">PASS</option>
+                <option value="OUT_OF_RANGE">OUT_OF_RANGE</option>
+              </select>
+            </div>
+            <div class="form-group" style="margin:0;">
+              <label class="form-label" for="insp-record-status">Record Status</label>
+              <select id="insp-record-status" class="select">
+                <option value="">All Record Statuses</option>
+                <option value="finalized">FINALIZED</option>
+                <option value="amended">AMENDED</option>
+                <option value="voided">VOIDED</option>
+              </select>
+            </div>
+            <div class="form-group" style="margin:0;">
+              <label class="form-label" for="insp-limit">Page Size</label>
+              <select id="insp-limit" class="select mono">
+                <option value="25">25</option>
+                <option value="50" selected>50</option>
+                <option value="100">100</option>
+                <option value="200">200</option>
+              </select>
+            </div>
+            <div>
+              <button type="submit" class="btn btn-primary" style="width:100%;">Apply Filters</button>
+            </div>
+          </form>
+        </div>
+
+        <div id="insp-summary-cards" class="grid-cards">
+          <div class="card"><div class="metric-label">Total Readings</div><div id="kpi-total" class="metric-value">—</div></div>
+          <div class="card"><div class="metric-label">Active Readings</div><div id="kpi-active" class="metric-value">—</div></div>
+          <div class="card"><div class="metric-label">PASS Count</div><div id="kpi-pass" class="metric-value">—</div></div>
+          <div class="card"><div class="metric-label">OUT_OF_RANGE</div><div id="kpi-oor" class="metric-value">—</div></div>
+          <div class="card"><div class="metric-label">Voided Count</div><div id="kpi-voided" class="metric-value">—</div></div>
+          <div class="card"><div class="metric-label">Amended Count</div><div id="kpi-amended" class="metric-value">—</div></div>
+          <div class="card"><div class="metric-label">Records With Amendment History</div><div id="kpi-amend-history" class="metric-value">—</div></div>
+          <div class="card"><div class="metric-label">Active Compliance %</div><div id="kpi-pct" class="metric-value">—</div></div>
+          <div class="card"><div class="metric-label">Open Corrective Actions</div><div id="kpi-ca-open" class="metric-value">—</div></div>
+          <div class="card"><div class="metric-label">Resolved Corrective Actions</div><div id="kpi-ca-resolved" class="metric-value">—</div></div>
+        </div>
+
+        <div style="display:flex;gap:8px;margin-bottom:16px;flex-wrap:wrap;" role="tablist" aria-label="Inspector Report Sections">
+          <button type="button" class="btn btn-primary" data-insp-tab="temperatures">Temperature History</button>
+          <button type="button" class="btn btn-secondary" data-insp-tab="corrective">Corrective Actions</button>
+          ${canViewAudit ? '<button type="button" class="btn btn-secondary" data-insp-tab="audit">Audit Trail</button>' : ''}
+        </div>
+
+        <section id="insp-section-temperatures">
+          <div id="insp-temp-list" class="loading-state">Loading temperature history...</div>
+        </section>
+
+        <section id="insp-section-corrective" style="display:none;">
+          <div id="insp-ca-list" class="loading-state">Loading corrective actions...</div>
+        </section>
+
+        ${
+          canViewAudit
+            ? `<section id="insp-section-audit" style="display:none;">
+                <div id="insp-audit-list" class="loading-state">Loading audit trail...</div>
+              </section>`
+            : ''
+        }
+
+        <div style="display:flex;align-items:center;justify-content:space-between;margin-top:16px;gap:12px;flex-wrap:wrap;">
+          <div id="insp-page-info" class="mono" style="font-size:var(--text-sm);color:var(--text-secondary);">Page 1</div>
+          <div style="display:flex;gap:8px;">
+            <button type="button" id="insp-prev-btn" class="btn btn-secondary btn-sm" disabled>Previous</button>
+            <button type="button" id="insp-next-btn" class="btn btn-secondary btn-sm" disabled>Next</button>
+          </div>
+        </div>
+      </div>
+      <script src="/js/inspector.js"></script>
+    `;
+
+    return res.send(
+      renderAppShell({
+        title: 'Inspector Dashboard — QSR Operations',
+        csrfToken: res.locals.csrfToken,
+        auth: req.auth,
+        activeNav: 'inspector',
+        contentHtml,
+      })
+    );
+  } catch (err) {
+    return next(err);
+  }
 });
 
 router.get('/kitchen', requireAuth, (req, res) => {

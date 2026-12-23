@@ -55,6 +55,7 @@ function renderAppShell({ title, csrfToken, auth, activeNav, contentHtml }) {
   const navItems = [
     { key: 'dashboard', href: '/dashboard', label: 'Dashboard', roles: ['owner', 'gm', 'lead', 'staff', 'viewer'] },
     { key: 'manager', href: '/manager', label: 'Manager View', roles: ['owner', 'gm', 'lead'] },
+    { key: 'inspector', href: '/inspector', label: 'Inspector View', roles: ['owner', 'gm', 'inspector', 'viewer'] },
     { key: 'haccp', href: '/haccp', label: 'Temperature Logs', roles: ['owner', 'gm', 'lead', 'staff', 'viewer'] },
     { key: 'corrective-actions', href: '/corrective-actions', label: 'Corrective Actions', roles: ['owner', 'gm', 'lead', 'viewer'] },
     { key: 'content-groups', href: '/content-groups', label: 'Content Groups', roles: ['owner', 'gm'] },

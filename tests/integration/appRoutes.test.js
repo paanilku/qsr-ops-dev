@@ -146,7 +146,7 @@ test('Integration: health, setup, login, location creation, roles, and logout', 
     });
     assert.equal(rolesRes.status, 200);
     const rolesJson = await rolesRes.json();
-    assert.equal(rolesJson.roles.length, 5);
+    assert.equal(rolesJson.roles.length, 6);
 
     // 6. Logout
     const logoutRes = await fetch(`${baseUrl}/api/auth/logout`, {
