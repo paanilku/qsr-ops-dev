@@ -97,8 +97,10 @@ async function submitHaccpLog({
   notes = '',
   correctiveAction = null,
   clientCapturedAt = null,
+  syncOperationId = null,
+  client: externalClient = null,
 }) {
-  return withTransaction(async (client) => {
+  const runInTx = async (client) => {
     // 1. Validate active location in organization
     const { rows: locRows } = await client.query(
       'SELECT id FROM locations WHERE id = $1 AND organization_id = $2 AND is_active = TRUE',
@@ -176,13 +178,13 @@ async function submitHaccpLog({
          staff_id, device_id, equipment_id, task_type, measurement_type,
          reading_value, measurement_unit, canonical_reading, canonical_unit,
          configured_threshold, payload, is_exception, result_status, corrective_action_status,
-         status, device_captured_at, server_received_at
+         status, device_captured_at, server_received_at, sync_operation_id
        ) VALUES (
          $1, $2, 'haccp_logs', $3, $4,
          $5, $6, $7, $8, $9,
          $10, $11, $12, $13,
          $14, $15, $16, $17, $18,
-         'finalized', $19, NOW()
+         'finalized', $19, NOW(), $20
        )
        RETURNING *`,
       [
@@ -205,6 +207,7 @@ async function submitHaccpLog({
         evaluation.resultStatus,
         caStatus,
         safeCaptureTs.toISOString(),
+        syncOperationId,
       ]
     );
     const createdLog = logRows[0];
@@ -273,7 +276,8 @@ async function submitHaccpLog({
     });
 
     return { logEntry: createdLog, correctiveAction: createdCa };
-  });
+  };
+  return externalClient ? runInTx(externalClient) : withTransaction(runInTx);
 }
 
 async function listHaccpLogs({ organizationId, locationId = null, resultStatus = null, limit = 100 }) {

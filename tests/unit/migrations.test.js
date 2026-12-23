@@ -14,6 +14,7 @@ test('SQL migrations exist in ordered sequence', () => {
     '002_seed_roles_permissions.sql',
     '003_audit_immutability.sql',
     '004_milestone2_operational_core.sql',
+    '005_milestone3_devices_offline.sql',
   ]);
 });
 

@@ -81,6 +81,15 @@ async function loadAuthContext(req, res, next) {
       }
     }
 
+    let pinStaffId = req.session.staffId || null;
+    let pinExpired = false;
+    if (req.session.authMethod === 'pin' && req.session.pinExpiresAt && Date.now() > req.session.pinExpiresAt) {
+      pinStaffId = null;
+      pinExpired = true;
+      delete req.session.staffId;
+      delete req.session.pinExpiresAt;
+    }
+
     req.auth = {
       user,
       memberships,
@@ -89,6 +98,8 @@ async function loadAuthContext(req, res, next) {
       activeLocation,
       authMethod: req.session.authMethod || 'password',
       deviceId: req.session.deviceId || null,
+      pinStaffId,
+      pinExpired,
     };
     res.locals.auth = req.auth;
     return next();
@@ -323,6 +334,153 @@ async function authPin({ organizationId, locationId, staffId, pin, deviceId }) {
   };
 }
 
+/**
+ * PIN-only authentication for Shared Kitchen Devices.
+ * Resolves employee strictly from (organizationId, locationId, deviceId, pin).
+ * Never trusts client-supplied staffId and rejects duplicate PINs (409).
+ */
+async function authPinByDevice({ organizationId, locationId, pin, deviceId }) {
+  const pool = getPool();
+  const pinCheck = validatePinFormat(pin);
+  if (!pinCheck.valid) {
+    return { ok: false, status: 400, error: pinCheck.reason };
+  }
+  if (!organizationId || !locationId || !deviceId) {
+    return { ok: false, status: 400, error: 'organizationId, locationId, and deviceId are required.' };
+  }
+
+  // 1. Verify active device binding
+  const { rows: deviceRows } = await pool.query(
+    `SELECT id, status FROM devices
+     WHERE id = $1 AND organization_id = $2 AND location_id = $3`,
+    [deviceId, organizationId, locationId]
+  );
+  if (deviceRows.length === 0 || deviceRows[0].status !== 'active') {
+    await recordAuditEvent(pool, {
+      organizationId,
+      locationId,
+      targetTable: 'devices',
+      targetRecordId: deviceId,
+      actionType: 'PIN_AUTH_DEVICE_REJECTED',
+      reason: 'Unregistered or revoked device attempted PIN-only auth.',
+    });
+    return { ok: false, status: 403, error: 'Device is not active or not bound to this location.' };
+  }
+
+  // 2. Device-scoped brute-force rate limiting
+  const rateKey = `pin_device:${organizationId}:${locationId}:${deviceId}`;
+  const { rows: rateRows } = await pool.query(
+    'SELECT attempts, locked_until FROM auth_rate_limits WHERE rate_key = $1',
+    [rateKey]
+  );
+  const rate = rateRows[0];
+  if (rate && rate.locked_until && new Date(rate.locked_until) > new Date()) {
+    return {
+      ok: false,
+      status: 429,
+      error: 'Device PIN entry temporarily locked due to too many failed attempts.',
+      lockedUntil: rate.locked_until,
+    };
+  }
+
+  // 3. Query all active staff assigned to this location with a PIN hash
+  const { rows: candidates } = await pool.query(
+    `SELECT s.id, s.first_name, s.last_name, s.initials, s.pin_hash, sla.role_key
+     FROM staff s
+     JOIN staff_location_assignments sla ON sla.staff_id = s.id
+     WHERE s.organization_id = $1
+       AND sla.location_id = $2
+       AND s.is_active = TRUE
+       AND sla.is_active = TRUE
+       AND s.pin_hash IS NOT NULL`,
+    [organizationId, locationId]
+  );
+
+  // Check all candidates to detect duplicate PIN conflicts without picking ambiguously
+  const matches = [];
+  for (const c of candidates) {
+    if (await verifyPin(pin, c.pin_hash)) {
+      matches.push(c);
+    }
+  }
+
+  if (matches.length > 1) {
+    await recordAuditEvent(pool, {
+      organizationId,
+      locationId,
+      targetTable: 'devices',
+      targetRecordId: deviceId,
+      actionType: 'PIN_DUPLICATE_CONFLICT',
+      reason: `Duplicate PIN conflict across ${matches.length} staff members at location.`,
+    });
+    return {
+      ok: false,
+      status: 409,
+      error: 'Duplicate PIN conflict detected at this location. Owner must reset conflicting PINs.',
+    };
+  }
+
+  if (matches.length === 0) {
+    const prevAttempts = rate && (!rate.locked_until || new Date(rate.locked_until) <= new Date())
+      ? rate.attempts
+      : 0;
+    const nextAttempts = prevAttempts + 1;
+    const lockedUntil =
+      nextAttempts >= config.pinMaxAttempts
+        ? new Date(Date.now() + config.pinLockoutMinutes * 60 * 1000)
+        : null;
+
+    await pool.query(
+      `INSERT INTO auth_rate_limits (rate_key, attempts, locked_until, updated_at)
+       VALUES ($1, $2, $3, NOW())
+       ON CONFLICT (rate_key) DO UPDATE
+       SET attempts = EXCLUDED.attempts, locked_until = EXCLUDED.locked_until, updated_at = NOW()`,
+      [rateKey, nextAttempts, lockedUntil]
+    );
+
+    await recordAuditEvent(pool, {
+      organizationId,
+      locationId,
+      targetTable: 'devices',
+      targetRecordId: deviceId,
+      actionType: lockedUntil ? 'PIN_LOCKED_OUT' : 'PIN_AUTH_FAILED',
+      reason: `Failed PIN-only attempt ${nextAttempts}/${config.pinMaxAttempts}`,
+    });
+
+    if (lockedUntil) {
+      return {
+        ok: false,
+        status: 429,
+        error: 'Device PIN entry temporarily locked due to too many failed attempts.',
+        lockedUntil,
+      };
+    }
+    return { ok: false, status: 401, error: 'Invalid staff PIN.' };
+  }
+
+  const staff = matches[0];
+  await pool.query('DELETE FROM auth_rate_limits WHERE rate_key = $1', [rateKey]);
+  await recordAuditEvent(pool, {
+    organizationId,
+    locationId,
+    targetTable: 'staff',
+    targetRecordId: staff.id,
+    actionType: 'PIN_AUTH_SUCCESS',
+    actorStaffId: staff.id,
+  });
+
+  return {
+    ok: true,
+    staff: {
+      id: staff.id,
+      firstName: staff.first_name,
+      lastName: staff.last_name,
+      initials: staff.initials,
+      roleKey: staff.role_key,
+    },
+  };
+}
+
 module.exports = {
   loadAuthContext,
   requireAuth,
@@ -331,4 +489,5 @@ module.exports = {
   requireOrgAccess,
   requireLocationAccess,
   authPin,
+  authPinByDevice,
 };

@@ -267,52 +267,54 @@ router.get('/staff', requireAuth, requireRole(['owner', 'gm']), (req, res) => {
         </form>
       </div>
     </div>
-    <script>
-      async function loadStaff() {
-        const container = document.getElementById('staff-list');
-        try {
-          const data = await window.QSROps.apiFetch('/api/staff');
-          if (!data.staff.length) {
-            container.className = 'empty-state';
-            container.textContent = 'No staff members found.';
-            return;
-          }
-          container.className = 'table-wrap';
-          const rows = data.staff.map(s => {
-            const locs = (s.assignments || []).map(a => a.store_name + ' (' + a.role_key + ')').join(', ') || 'Org-level';
-            return '<tr><td><strong>' + s.first_name + ' ' + s.last_name + '</strong></td><td class="mono">' + s.initials + '</td><td>' + locs + '</td><td><span class="badge ' + (s.is_active ? 'badge-success' : 'badge-neutral') + '">' + (s.is_active ? 'Active' : 'Inactive') + '</span></td></tr>';
-          }).join('');
-          container.innerHTML = '<table class="table"><thead><tr><th>Name</th><th>Initials</th><th>Assignments</th><th>Status</th></tr></thead><tbody>' + rows + '</tbody></table>';
-        } catch (err) {
-          container.className = 'error-state';
-          container.textContent = err.message;
-        }
-      }
-      document.getElementById('add-staff-form').addEventListener('submit', async (e) => {
-        e.preventDefault();
-        const locId = document.getElementById('st-loc').value;
-        const roleKey = document.getElementById('st-role').value;
-        const assignments = locId ? [{ locationId: locId, roleKey }] : [];
-        try {
-          await window.QSROps.apiFetch('/api/staff', {
-            method: 'POST',
-            body: JSON.stringify({
-              firstName: document.getElementById('st-first').value,
-              lastName: document.getElementById('st-last').value,
-              initials: document.getElementById('st-init').value,
-              pin: document.getElementById('st-pin').value,
-              assignments,
-            }),
-          });
-          window.QSROps.closeModal('add-staff-modal');
-          loadStaff();
-          window.QSROps.showToast('Staff member added.', 'success');
-        } catch (err) {
-          window.QSROps.showToast(err.message, 'error');
-        }
-      });
-      loadStaff();
-    </script>
+
+    <div id="edit-staff-modal" class="modal-backdrop" role="dialog" aria-modal="true">
+      <div class="modal">
+        <h2 class="card-title" style="margin-bottom:16px;">Edit Staff Member</h2>
+        <form id="edit-staff-form">
+          <input type="hidden" id="edit-st-id">
+          <div class="form-group"><label class="form-label" for="edit-st-first">First Name</label><input id="edit-st-first" class="input" required></div>
+          <div class="form-group"><label class="form-label" for="edit-st-last">Last Name</label><input id="edit-st-last" class="input" required></div>
+          <div class="form-group"><label class="form-label" for="edit-st-init">Initials</label><input id="edit-st-init" class="input mono" maxlength="6" required></div>
+          <div class="modal-actions">
+            <button type="button" class="btn btn-secondary" data-close-modal="edit-staff-modal">Cancel</button>
+            <button type="submit" class="btn btn-primary">Save Changes</button>
+          </div>
+        </form>
+      </div>
+    </div>
+
+    <div id="reset-pin-modal" class="modal-backdrop" role="dialog" aria-modal="true">
+      <div class="modal">
+        <h2 class="card-title" style="margin-bottom:12px;">Reset Staff PIN</h2>
+        <p id="reset-pin-target" style="font-size:var(--text-sm);color:var(--text-secondary);margin-top:0;"></p>
+        <form id="reset-pin-form">
+          <input type="hidden" id="reset-pin-staff-id">
+          <div class="form-group"><label class="form-label" for="reset-pin-input">New 4-Digit PIN</label><input id="reset-pin-input" type="password" inputmode="numeric" pattern="\\d{4}" maxlength="4" class="input mono" required autocomplete="off"></div>
+          <div class="modal-actions">
+            <button type="button" class="btn btn-secondary" data-close-modal="reset-pin-modal">Cancel</button>
+            <button type="submit" class="btn btn-primary">Update PIN</button>
+          </div>
+        </form>
+      </div>
+    </div>
+
+    <div id="assignments-modal" class="modal-backdrop" role="dialog" aria-modal="true">
+      <div class="modal">
+        <h2 class="card-title" style="margin-bottom:12px;">Manage Location Assignments</h2>
+        <p id="assignments-target" style="font-size:var(--text-sm);color:var(--text-secondary);margin-top:0;"></p>
+        <form id="assignments-form">
+          <input type="hidden" id="assign-staff-id">
+          <div id="assignments-locations-box" style="margin-bottom:16px;"></div>
+          <div class="modal-actions">
+            <button type="button" class="btn btn-secondary" data-close-modal="assignments-modal">Cancel</button>
+            <button type="submit" class="btn btn-primary">Save Assignments</button>
+          </div>
+        </form>
+      </div>
+    </div>
+    <script type="application/json" id="org-locations-data">${JSON.stringify(req.auth.locations || []).replace(/</g, '\\u003c')}</script>
+    <script src="/js/staff.js"></script>
   `;
   res.send(
     renderAppShell({
@@ -602,7 +604,7 @@ router.get('/kitchen/temperatures', requireAuth, (req, res) => {
       </header>
       <main class="content" style="max-width:720px;">
         <div class="card">
-          <form id="haccp-submit-form">
+          <form id="haccp-submit-form" data-submission-context="kitchen">
             <div class="form-group"><label class="form-label" for="haccp-location">Location</label><select id="haccp-location" class="select">${locOptions}</select></div>
             <div class="form-group"><label class="form-label" for="haccp-template">Temperature Check</label><select id="haccp-template" class="select"></select></div>
             <p id="haccp-threshold-hint" class="form-hint"></p>
@@ -714,6 +716,170 @@ router.get('/settings/modules', requireAuth, requireRole(['owner']), (req, res) 
   );
 });
 
+router.get('/settings/devices', requireAuth, requireRole(['owner', 'gm']), (req, res) => {
+  const locOptions = req.auth.locations
+    .map(
+      (l) =>
+        `<option value="${escapeHtml(l.id)}" ${req.auth.activeLocation?.id === l.id ? 'selected' : ''}>${escapeHtml(
+          l.store_name
+        )} (#${escapeHtml(l.store_number)})</option>`
+    )
+    .join('');
+
+  const contentHtml = `
+    <div class="page-header">
+      <h1 class="page-title">Settings &gt; Devices</h1>
+      <button type="button" class="btn btn-primary" data-open-modal="register-device-modal">+ Register Device</button>
+    </div>
+
+    <div id="device-invite-box" class="card" style="display:none;margin-bottom:20px;border-color:var(--accent);">
+      <div class="card-header"><h2 class="card-title">Single-Use Pairing Invitation</h2></div>
+      <div style="display:grid;grid-template-columns:240px 1fr;gap:20px;align-items:start;">
+        <div style="text-align:center;background:#FFFFFF;padding:12px;border:1px solid var(--border-color);border-radius:var(--radius-control);">
+          <img id="invite-qr-img" src="" alt="Single-use QR code for Android tablet pairing" width="216" height="216" style="display:block;margin:0 auto;">
+        </div>
+        <div>
+          <p style="margin:0 0 12px;color:var(--text-secondary);">
+            <strong>Pairing Instructions:</strong> Open the camera or QR scanner on your Android tablet to scan this single-use QR code, or open the pairing URL in Android Chrome and enter the manual code as a fallback.
+          </p>
+          <div style="display:grid;grid-template-columns:1fr 1fr;gap:12px;">
+            <div><div class="form-label">Manual Pairing Code (Fallback)</div><div id="invite-manual-code" class="mono" style="font-size:var(--text-2xl);font-weight:700;">—</div></div>
+            <div><div class="form-label">Expires At</div><div id="invite-expires" class="mono" style="font-size:var(--text-sm);">—</div></div>
+          </div>
+          <div style="margin-top:12px;"><div class="form-label">Pairing URL</div><code id="invite-pairing-url" class="mono" style="word-break:break-all;font-size:var(--text-xs);"></code></div>
+        </div>
+      </div>
+    </div>
+
+    <div id="devices-list" class="loading-state">Loading registered devices...</div>
+
+    <div id="register-device-modal" class="modal-backdrop" role="dialog" aria-modal="true">
+      <div class="modal">
+        <h2 class="card-title" style="margin-bottom:16px;">Register Android / Kitchen Device</h2>
+        <form id="register-device-form">
+          <div class="form-group"><label class="form-label" for="dev-location">Location</label><select id="dev-location" class="select">${locOptions}</select></div>
+          <div class="form-group"><label class="form-label" for="dev-name">Device Name</label><input id="dev-name" class="input" required placeholder="e.g. Line 1 Kitchen Tablet"></div>
+          <div class="form-group"><label class="form-label" for="dev-mode">Device Mode</label>
+            <select id="dev-mode" class="select">
+              <option value="shared">Shared Device Mode (Multiple Staff via PIN)</option>
+              <option value="personal">Personal Device Mode</option>
+            </select>
+          </div>
+          <div class="form-group"><label class="form-label" for="dev-expiry">Invitation Expiry (Minutes)</label><input id="dev-expiry" type="number" min="1" max="120" value="15" class="input mono"></div>
+          <div class="modal-actions">
+            <button type="button" class="btn btn-secondary" data-close-modal="register-device-modal">Cancel</button>
+            <button type="submit" class="btn btn-primary">Generate Pairing Invitation</button>
+          </div>
+        </form>
+      </div>
+    </div>
+
+    <div id="revoke-device-modal" class="modal-backdrop" role="dialog" aria-modal="true">
+      <div class="modal">
+        <h2 class="card-title" style="margin-bottom:16px;">Revoke Device</h2>
+        <form id="revoke-device-form">
+          <input type="hidden" id="revoke-device-id">
+          <div class="form-group"><label class="form-label" for="revoke-reason">Revocation Reason</label><input id="revoke-reason" class="input" required placeholder="e.g. Tablet lost or decommissioned"></div>
+          <div class="modal-actions">
+            <button type="button" class="btn btn-secondary" data-close-modal="revoke-device-modal">Cancel</button>
+            <button type="submit" class="btn btn-primary">Revoke Device</button>
+          </div>
+        </form>
+      </div>
+    </div>
+
+    <div id="device-activity-modal" class="modal-backdrop" role="dialog" aria-modal="true">
+      <div class="modal">
+        <h2 class="card-title" style="margin-bottom:16px;">Device Activity History</h2>
+        <div id="device-activity-body" class="loading-state">Loading...</div>
+        <div class="modal-actions"><button type="button" class="btn btn-secondary" data-close-modal="device-activity-modal">Close</button></div>
+      </div>
+    </div>
+    <script src="/js/devices.js"></script>
+  `;
+  res.send(
+    renderAppShell({
+      title: 'Devices — QSR Operations',
+      csrfToken: res.locals.csrfToken,
+      auth: req.auth,
+      activeNav: 'devices',
+      contentHtml,
+    })
+  );
+});
+
+router.get('/pair', (req, res) => {
+  const bodyHtml = `
+    <div class="auth-shell">
+      <main class="auth-card">
+        <span class="badge badge-info">Device Pairing</span>
+        <h1 style="margin:8px 0 4px;font-size:var(--text-2xl);">Pair Kitchen Tablet</h1>
+        <p id="pair-status" style="margin:0 0 20px;color:var(--text-secondary);font-size:var(--text-sm);">
+          Confirm pairing using your single-use QR invitation or manual pairing code.
+        </p>
+        <div id="pair-error" class="error-state" style="display:none;margin-bottom:16px;padding:12px;text-align:left;"></div>
+        <form id="pair-form">
+          <div class="form-group">
+            <label class="form-label" for="pair-token">Pairing Token (from QR)</label>
+            <input id="pair-token" class="input mono" autocomplete="off" placeholder="Auto-filled from QR URL">
+          </div>
+          <div class="form-group">
+            <label class="form-label" for="pair-code">Or Manual Pairing Code</label>
+            <input id="pair-code" class="input mono" autocomplete="off" placeholder="XXXX-XXXX">
+          </div>
+          <button type="submit" class="btn btn-primary btn-kitchen" style="width:100%;">Confirm Device Pairing</button>
+        </form>
+      </main>
+    </div>
+    <script src="/js/pair.js"></script>
+  `;
+  res.send(renderBaseLayout({ title: 'Pair Device — QSR Operations', csrfToken: res.locals.csrfToken, bodyHtml }));
+});
+
+router.get('/kitchen/queue', (req, res) => {
+  const bodyHtml = `
+    <div class="kitchen-shell">
+      <header class="kitchen-topbar">
+        <div><strong>Offline Queue &amp; Sync Status</strong></div>
+        <div style="display:flex;align-items:center;gap:8px;">
+          <span id="kitchen-net-badge" class="badge badge-success">ONLINE</span>
+          <span id="kitchen-queue-badge" class="badge badge-neutral">Offline Queue: 0 Pending</span>
+          <a href="/kitchen" class="btn btn-secondary btn-sm">Kitchen Home</a>
+        </div>
+      </header>
+      <main class="content">
+        <div class="page-header">
+          <h1 class="page-title">Synchronization Queue</h1>
+          <button type="button" id="retry-sync-btn" class="btn btn-primary btn-kitchen">Retry Sync Now</button>
+        </div>
+        <div id="device-revoked-banner" class="error-state" style="display:none;margin-bottom:16px;">
+          <strong>Device Revoked</strong> — This tablet's credentials have been revoked by an Owner. Pending offline records are preserved for administrative review.
+        </div>
+        <div id="offline-queue-list" class="loading-state">Loading offline queue...</div>
+        <div id="recover-op-modal" class="modal-backdrop" role="dialog" aria-modal="true">
+          <div class="modal">
+            <h2 class="card-title" style="margin-bottom:12px;">Recover Unattributed Record (Audited)</h2>
+            <p style="font-size:var(--text-sm);color:var(--text-secondary);margin-top:0;">
+              Assign the responsible employee and provide an audit reason. The original capture timestamp and operation ID are preserved.
+            </p>
+            <form id="recover-op-form">
+              <input type="hidden" id="recover-op-id">
+              <div class="form-group"><label class="form-label" for="recover-staff-id">Responsible Employee</label><select id="recover-staff-id" class="select" required></select></div>
+              <div class="form-group"><label class="form-label" for="recover-reason">Mandatory Recovery Reason</label><textarea id="recover-reason" class="textarea" required minlength="3" placeholder="Explain why this offline record is being attributed..."></textarea></div>
+              <div class="modal-actions">
+                <button type="button" class="btn btn-secondary" data-close-modal="recover-op-modal">Cancel</button>
+                <button type="submit" class="btn btn-primary">Recover &amp; Sync</button>
+              </div>
+            </form>
+          </div>
+        </div>
+      </main>
+    </div>
+    <script src="/js/kitchen-offline.js"></script>
+  `;
+  res.send(renderBaseLayout({ title: 'Sync Status — QSR Operations', csrfToken: res.locals.csrfToken, bodyHtml }));
+});
+
 router.get('/kitchen', requireAuth, (req, res) => {
   const loc = req.auth.activeLocation;
   const locLabel = loc ? `${loc.store_name} (#${loc.store_number})` : 'No Location Assigned';
@@ -724,8 +890,9 @@ router.get('/kitchen', requireAuth, (req, res) => {
           <strong>QSR Operations</strong>
           <span class="badge badge-neutral" style="margin-left:8px;">${escapeHtml(locLabel)}</span>
         </div>
-        <div style="display:flex;align-items:center;gap:8px;">
-          <span class="badge badge-success">ONLINE</span>
+        <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;">
+          <span id="kitchen-net-badge" class="badge badge-success">ONLINE</span>
+          <span id="kitchen-queue-badge" class="badge badge-neutral">Offline Queue: 0 Pending</span>
           <a href="/dashboard" class="btn btn-secondary btn-sm">Exit Kitchen</a>
         </div>
       </header>
@@ -735,15 +902,30 @@ router.get('/kitchen', requireAuth, (req, res) => {
         <a href="#labels" class="kitchen-nav-btn">Date Labels</a>
         <a href="/corrective-actions" class="kitchen-nav-btn">Corrective Actions</a>
         <a href="#tasks" class="kitchen-nav-btn">Tasks Due</a>
-        <a href="#sync" class="kitchen-nav-btn">Sync Status</a>
+        <a href="/kitchen/queue" class="kitchen-nav-btn">Sync Status</a>
       </nav>
       <main class="content">
+        <div id="device-revoked-banner" class="error-state" style="display:none;margin-bottom:16px;">
+          <strong>Device Revoked</strong> — Contact your Owner or Manager.
+        </div>
+        <div class="card" style="margin-bottom:16px;">
+          <div class="card-header">
+            <h2 class="card-title">Shared Device Staff Identification</h2>
+            <span id="kitchen-staff-banner" class="badge badge-neutral">No Staff Identified (PIN Required)</span>
+          </div>
+          <form id="shared-pin-form" style="display:grid;grid-template-columns:220px auto auto;gap:12px;align-items:end;">
+            <div class="form-group" style="margin:0;"><label class="form-label" for="pin-code-input">4-Digit Employee PIN</label><input id="pin-code-input" type="password" inputmode="numeric" pattern="\\d{4}" maxlength="4" class="input mono pin-display" placeholder="••••" required autocomplete="off"></div>
+            <button type="submit" class="btn btn-primary btn-kitchen">Identify</button>
+            <button type="button" id="switch-staff-btn" class="btn btn-secondary btn-kitchen">Switch Staff</button>
+          </form>
+        </div>
         <div class="card">
           <div class="card-header"><h2 class="card-title">Kitchen Operations</h2></div>
-          <p style="color:var(--text-secondary);margin:0;">Tap <strong>Temperature Logs</strong> above to submit HACCP readings for ${escapeHtml(locLabel)}.</p>
+          <p style="color:var(--text-secondary);margin:0;">Tap <strong>Temperature Logs</strong> above to submit HACCP readings for ${escapeHtml(locLabel)}, or <strong>Sync Status</strong> to inspect the offline queue.</p>
         </div>
       </main>
     </div>
+    <script src="/js/kitchen-offline.js"></script>
   `;
   res.send(renderBaseLayout({ title: 'Kitchen Tablet — QSR Operations', csrfToken: res.locals.csrfToken, bodyHtml }));
 });

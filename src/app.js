@@ -18,6 +18,8 @@ const orgRoutes = require('./routes/orgRoutes');
 const moduleRoutes = require('./routes/moduleRoutes');
 const contentRoutes = require('./routes/contentRoutes');
 const haccpRoutes = require('./routes/haccpRoutes');
+const { router: deviceRoutes } = require('./routes/deviceRoutes');
+const syncRoutes = require('./routes/syncRoutes');
 const viewRoutes = require('./routes/viewRoutes');
 
 function createApp({ sessionStore } = {}) {
@@ -73,6 +75,7 @@ function createApp({ sessionStore } = {}) {
       name: 'qsr_ops.sid',
       secret: config.sessionSecret,
       store,
+      proxy: config.trustProxy,
       resave: false,
       saveUninitialized: false,
       cookie: {
@@ -94,6 +97,8 @@ function createApp({ sessionStore } = {}) {
   app.use(moduleRoutes);
   app.use(contentRoutes);
   app.use(haccpRoutes);
+  app.use(deviceRoutes);
+  app.use(syncRoutes);
   app.use(viewRoutes);
 
   // 404 Handler

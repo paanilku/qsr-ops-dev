@@ -32,7 +32,7 @@ window.QSROps = (function () {
       },
       options.headers || {}
     );
-    const res = await fetch(url, Object.assign({}, options, { headers }));
+    const res = await fetch(url, Object.assign({ credentials: 'same-origin' }, options, { headers }));
     const data = await res.json().catch(() => ({}));
     if (!res.ok) {
       const err = new Error(data.error || `Request failed (${res.status})`);

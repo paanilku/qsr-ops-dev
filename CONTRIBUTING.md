@@ -45,3 +45,8 @@ Do not duplicate these implementations across modules:
 - **Template Immutability**: Never mutate a published `template_versions` row; create a new version via `createNewTemplateVersion()`.
 - **Owner Amendments & Voids**: Never hard-delete `log_entries` or `corrective_actions`. Use `amendLogEntry()` and `voidLogEntry()` in `src/services/haccpService.js` guarded by `requireOwner()`.
 - **Strict CSP**: Never use inline `onclick=` attributes; use delegated event listeners in external `/public/js/*.js` files.
+
+## Milestone 3 Offline & Device Contracts
+
+- **Idempotency**: Every offline operation MUST use `crypto.randomUUID()` as `operationId` and synchronize through `POST /api/sync/operations` backed by `sync_operations` and `log_entries.sync_operation_id`.
+- **No Sensitive Caching**: `public/service-worker.js` MUST NOT cache `/api/*` responses or delete IndexedDB data during cache updates.

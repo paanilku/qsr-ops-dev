@@ -108,6 +108,38 @@ test('Integration: health, setup, login, location creation, roles, and logout', 
     const dashHtmlAfter = await dashAfter.text();
     assert.match(dashHtmlAfter, /Active Locations<\/div><div class="metric-value">1<\/div>/);
 
+    // 7. Staff & PINs page regression: loads /js/staff.js, no synchronous QSROps call, Add Staff works
+    const staffPage = await fetch(`${baseUrl}/staff`, { headers: { Cookie: authCookie } });
+    assert.equal(staffPage.status, 200);
+    const staffHtml = await staffPage.text();
+    assert.doesNotMatch(staffHtml, /\sonclick=/i);
+    assert.match(staffHtml, /<script src="\/js\/staff\.js"><\/script>/);
+
+    const staffJs = await (await fetch(`${baseUrl}/js/staff.js`)).text();
+    assert.match(staffJs, /DOMContentLoaded/);
+
+    const addStaffRes = await fetch(`${baseUrl}/api/staff`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        'X-CSRF-Token': csrfToken,
+        Cookie: authCookie,
+      },
+      body: JSON.stringify({
+        firstName: 'Sam',
+        lastName: 'Cook',
+        initials: 'SC',
+        pin: '4321',
+        assignments: [{ locationId: locJson.location.id, roleKey: 'staff' }],
+      }),
+    });
+    assert.equal(addStaffRes.status, 201);
+
+    const listStaffRes = await fetch(`${baseUrl}/api/staff`, { headers: { Cookie: authCookie } });
+    assert.equal(listStaffRes.status, 200);
+    const listStaffJson = await listStaffRes.json();
+    assert.ok(listStaffJson.staff.some((s) => s.initials === 'SC'));
+
     // 5. Fetch roles
     const rolesRes = await fetch(`${baseUrl}/api/roles`, {
       headers: { Cookie: authCookie },

@@ -37,3 +37,18 @@ QSR Operations (`qsr_ops_dev` / `qsr_ops_prod`) is completely independent from a
 - **Owner-Only Amendments & Voids**: Enforced via `requireOwner()` (PIN-only sessions rejected) with mandatory reasons, `log_entry_revisions` history, and append-only `entry_audit_log` events.
 - **Migrations**: Run `npm run migrate` (or restart the `app` service) to apply `004_milestone2_operational_core.sql` non-destructively.
 - **Tests**: Run `npm test` (with `DATABASE_URL` set to also execute `tests/integration/postgresLive.test.js`).
+
+## Milestone 3: Android Tablets & Offline-First Operations
+
+- **Device Management (`/settings/devices`)**: Register `shared` or `personal` devices, generate single-use expiring pairing URLs/manual codes, view `device_activity_history`, reassign locations, and revoke devices.
+- **Secure Pairing (`/pair`, `POST /api/devices/pair`)**: Single-use SHA-256 hashed pairing tokens and manual codes (`XXXX-XXXX`); issues a device credential on confirmation without embedding permanent secrets in QR codes.
+- **Shared Device Mode (`/kitchen`)**: Location-bound tablet where each employee identifies themselves via 4-digit PIN (`POST /api/devices/shared/pin-auth`) with explicit **Switch Staff** support.
+- **PWA & Offline Queue (`public/manifest.json`, `public/service-worker.js`, `public/offline-sync.js`)**: Installable on Android Chrome; caches static shell assets only; queues HACCP readings + mandatory corrective actions in IndexedDB (`qsr_ops_offline`) with `crypto.randomUUID()` operation IDs; syncs idempotently via `POST /api/sync/operations` with exponential backoff.
+- **Android Hardware Testing Checklist**:
+  1. Open `/kitchen` in Android Chrome and install as PWA (`Add to Home screen`).
+  2. Pair tablet via `/pair` QR URL or manual code.
+  3. Identify staff via 4-digit PIN on `/kitchen`.
+  4. Disconnect Wi-Fi, submit PASS and OUT_OF_RANGE (with corrective action) readings, and confirm `SAVED ON DEVICE — PENDING SYNC`.
+  5. Restart Chrome and confirm pending items persist in `/kitchen/queue`.
+  6. Reconnect Wi-Fi and verify automatic sync without duplicates.
+  7. Revoke device in `/settings/devices` and confirm sync is blocked (`ACTION REQUIRED`).

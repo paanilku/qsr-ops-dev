@@ -4,6 +4,7 @@ const express = require('express');
 const { getPool } = require('../db/pool');
 const { requireAuth, requireOwner, requireRole, requireLocationAccess } = require('../middleware/auth');
 const { requireModuleEnabled } = require('../services/moduleService');
+const { authenticateDevice } = require('../services/deviceService');
 const {
   submitHaccpLog,
   listHaccpLogs,
@@ -16,15 +17,55 @@ const {
 
 const router = express.Router();
 
-async function resolveStaffId(req, requestedStaffId) {
-  const orgId = req.auth.activeOrg.organization_id;
+async function resolveSubmissionActor(req, orgId, locationId) {
   const pool = getPool();
-  const role = req.auth.activeOrg.role_key;
+  const isKitchenContext =
+    req.body?.submissionContext === 'kitchen' ||
+    req.auth?.authMethod === 'pin' ||
+    Boolean(req.get('X-Device-Id'));
 
-  if (requestedStaffId && (role === 'owner' || role === 'gm')) {
-    return requestedStaffId;
+  if (isKitchenContext) {
+    // 1. Validate paired device credentials
+    const deviceId = req.get('X-Device-Id') || req.auth?.deviceId;
+    const deviceCred = req.get('X-Device-Credential');
+    if (!deviceId || !deviceCred) {
+      throw Object.assign(new Error('Paired device credentials are required for Kitchen submissions.'), { status: 401 });
+    }
+    const devAuth = await authenticateDevice(deviceId, deviceCred);
+    if (!devAuth) {
+      throw Object.assign(new Error('Invalid device credentials.'), { status: 401 });
+    }
+    if (devAuth.revoked) {
+      throw Object.assign(new Error('Device has been revoked.'), { status: 403 });
+    }
+    if (devAuth.device.organization_id !== orgId || devAuth.device.location_id !== locationId) {
+      throw Object.assign(new Error('Device is not bound to this organization or location.'), { status: 403 });
+    }
+
+    // 2. Require active, non-expired server-side PIN staff identity (never fall back to Owner userId!)
+    if (req.auth?.pinExpired) {
+      throw Object.assign(new Error('Staff PIN session has expired. Please re-identify at /kitchen.'), { status: 401 });
+    }
+    if (req.auth?.authMethod !== 'pin' || !req.auth?.pinStaffId) {
+      throw Object.assign(new Error('Staff PIN identification is required before submitting.'), { status: 401 });
+    }
+
+    // 3. Verify staff is active and assigned to this location
+    const { rows: assignRows } = await pool.query(
+      `SELECT s.id FROM staff s
+       JOIN staff_location_assignments sla ON sla.staff_id = s.id
+       WHERE s.id = $1 AND s.organization_id = $2 AND sla.location_id = $3
+         AND s.is_active = TRUE AND sla.is_active = TRUE`,
+      [req.auth.pinStaffId, orgId, locationId]
+    );
+    if (assignRows.length === 0) {
+      throw Object.assign(new Error('Authenticated staff member is not assigned to this location.'), { status: 403 });
+    }
+
+    return { staffId: req.auth.pinStaffId, deviceId: devAuth.device.id };
   }
 
+  // Management / Owner desktop context (must be password-authenticated)
   const { rows } = await pool.query(
     'SELECT id FROM staff WHERE organization_id = $1 AND user_id = $2 AND is_active = TRUE',
     [orgId, req.auth.user.id]
@@ -32,7 +73,7 @@ async function resolveStaffId(req, requestedStaffId) {
   if (rows.length === 0) {
     throw Object.assign(new Error('No active staff profile linked to current user.'), { status: 403 });
   }
-  return rows[0].id;
+  return { staffId: rows[0].id, deviceId: null };
 }
 
 // --- HACCP Logs ---
@@ -70,21 +111,21 @@ router.post(
     try {
       const orgId = req.auth.activeOrg.organization_id;
       const locationId = req.body?.locationId || req.auth.activeLocation?.id;
-      const { templateId, reading, unit, notes, equipmentId, correctiveAction, clientCapturedAt, staffId } =
+      const { templateId, reading, unit, notes, equipmentId, correctiveAction, clientCapturedAt } =
         req.body || {};
 
       if (!locationId || !templateId) {
         return res.status(400).json({ error: 'locationId and templateId are required.' });
       }
 
-      const resolvedStaffId = await resolveStaffId(req, staffId);
+      const actor = await resolveSubmissionActor(req, orgId, locationId);
       const result = await submitHaccpLog({
         organizationId: orgId,
         locationId,
         templateId,
-        staffId: resolvedStaffId,
+        staffId: actor.staffId,
         actorUserId: req.auth.user.id,
-        deviceId: req.auth.deviceId || null,
+        deviceId: actor.deviceId,
         equipmentId: equipmentId || null,
         reading,
         unit,
@@ -161,7 +202,12 @@ router.patch(
     try {
       const orgId = req.auth.activeOrg.organization_id;
       const { status, correctedReading, correctedUnit, resolutionNotes } = req.body || {};
-      const staffId = await resolveStaffId(req, null).catch(() => null);
+      const pool = getPool();
+      const { rows: staffRows } = await pool.query(
+        'SELECT id FROM staff WHERE organization_id = $1 AND user_id = $2 AND is_active = TRUE',
+        [orgId, req.auth.user.id]
+      );
+      const staffId = req.auth?.pinStaffId || staffRows[0]?.id || null;
       const updated = await updateCorrectiveActionStatus({
         organizationId: orgId,
         correctiveActionId: req.params.caId,

@@ -17,7 +17,10 @@ function renderBaseLayout({ title, csrfToken = '', bodyHtml, bodyClass = '' }) {
   <meta charset="UTF-8">
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
   <meta name="csrf-token" content="${escapeHtml(csrfToken)}">
+  <meta name="theme-color" content="#DC2626">
   <title>${escapeHtml(title)}</title>
+  <link rel="manifest" href="/manifest.json">
+  <link rel="icon" href="/icons/icon.svg" type="image/svg+xml">
   <link rel="preconnect" href="https://fonts.googleapis.com">
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
   <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&family=JetBrains+Mono:wght@500;600;700&display=swap" rel="stylesheet">
@@ -29,6 +32,7 @@ function renderBaseLayout({ title, csrfToken = '', bodyHtml, bodyClass = '' }) {
   ${bodyHtml}
   <div id="toast-container" class="toast-container" aria-live="polite"></div>
   <script src="/js/app.js"></script>
+  <script src="/offline-sync.js"></script>
 </body>
 </html>`;
 }
@@ -56,6 +60,7 @@ function renderAppShell({ title, csrfToken, auth, activeNav, contentHtml }) {
     { key: 'content-groups', href: '/content-groups', label: 'Content Groups', roles: ['owner', 'gm'] },
     { key: 'locations', href: '/locations', label: 'Locations', roles: ['owner'] },
     { key: 'staff', href: '/staff', label: 'Staff & PINs', roles: ['owner', 'gm'] },
+    { key: 'devices', href: '/settings/devices', label: 'Settings > Devices', roles: ['owner', 'gm'] },
     { key: 'modules', href: '/settings/modules', label: 'Settings > Modules', roles: ['owner'] },
     { key: 'roles', href: '/roles', label: 'Roles & Permissions', roles: ['owner', 'gm'] },
     { key: 'kitchen', href: '/kitchen', label: 'Kitchen Tablet', roles: ['owner', 'gm', 'lead', 'staff'] },

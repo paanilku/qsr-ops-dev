@@ -35,11 +35,12 @@ services:
     environment:
       NODE_ENV: ${NODE_ENV:-development}
       PORT: 3000
+      PUBLIC_BASE_URL: ${PUBLIC_BASE_URL:-}
       DATABASE_URL: postgres://${POSTGRES_USER:-qsr_ops_user}:${POSTGRES_PASSWORD:?POSTGRES_PASSWORD is required}@db:5432/${POSTGRES_DB:-qsr_ops_dev}
       SESSION_SECRET: ${SESSION_SECRET:?SESSION_SECRET is required}
       SETUP_BOOTSTRAP_SECRET: ${SETUP_BOOTSTRAP_SECRET:?SETUP_BOOTSTRAP_SECRET is required}
-      COOKIE_SECURE: ${COOKIE_SECURE:-false}
-      TRUST_PROXY: ${TRUST_PROXY:-false}
+      COOKIE_SECURE: ${COOKIE_SECURE:-auto}
+      TRUST_PROXY: ${TRUST_PROXY:-true}
     networks:
       - qsr_ops_dev_net
     healthcheck:

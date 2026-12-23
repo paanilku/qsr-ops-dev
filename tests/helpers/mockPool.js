@@ -16,6 +16,9 @@ function createMockPool() {
     staff: [],
     staffLocations: [],
     devices: [],
+    devicePairingTokens: [],
+    deviceActivity: [],
+    syncOperations: [],
     rateLimits: new Map(),
     auditLog: [],
     contentGroups: [],
@@ -282,9 +285,9 @@ function createMockPool() {
       return { rows: sm ? [sm] : [] };
     }
 
-    if (s.includes('SELECT id FROM locations WHERE id = $1 AND organization_id = $2 AND is_active = TRUE')) {
+    if (s.includes('FROM locations WHERE id = $1 AND organization_id = $2 AND is_active = TRUE')) {
       const l = state.locations.find((x) => x.id === params[0] && x.organization_id === params[1] && x.is_active);
-      return { rows: l ? [{ id: l.id }] : [] };
+      return { rows: l ? [l] : [] };
     }
 
     if (s.startsWith('INSERT INTO content_groups')) {
@@ -358,6 +361,32 @@ function createMockPool() {
       if (existing) existing.is_active = true;
       else state.templateAssignments.push({ id: crypto.randomUUID(), organization_id: params[0], template_id: params[1], location_id: params[2], is_active: true });
       return { rows: [] };
+    }
+
+    if (s.includes('FROM template_assignments ta JOIN content_templates ct')) {
+      const assignedIds = new Set(
+        state.templateAssignments
+          .filter((a) => a.organization_id === params[0] && a.location_id === params[1] && a.is_active)
+          .map((a) => a.template_id)
+      );
+      const rows = state.templates
+        .filter((t) => assignedIds.has(t.id) && t.status === 'published')
+        .map((t) => {
+          const tv = state.templateVersions.find((v) => v.id === t.current_version_id);
+          return {
+            id: t.id,
+            name: t.name,
+            category: t.category,
+            description: t.description,
+            module_key: t.module_key,
+            content_group_id: t.content_group_id,
+            version_id: tv?.id,
+            version_number: tv?.version_number,
+            schema_definition: tv?.schema_definition,
+            published_at: tv?.published_at,
+          };
+        });
+      return { rows };
     }
 
     if (s.includes('FROM content_templates ct JOIN template_versions tv')) {
@@ -531,6 +560,268 @@ function createMockPool() {
 
     if (s.includes('FROM roles r LEFT JOIN role_permissions')) {
       return { rows: state.roles };
+    }
+
+    if (s.startsWith('INSERT INTO devices')) {
+      const d = {
+        id: crypto.randomUUID(),
+        organization_id: params[0],
+        location_id: params[1],
+        device_name: params[2],
+        device_mode: params[3],
+        assigned_user_id: params[4],
+        status: 'pending',
+        device_token_hash: null,
+        device_identifier: null,
+        last_seen_at: null,
+        last_sync_at: null,
+        created_at: new Date(),
+      };
+      state.devices.push(d);
+      return { rows: [d] };
+    }
+
+    if (s.startsWith('INSERT INTO device_pairing_tokens')) {
+      const t = {
+        id: crypto.randomUUID(),
+        organization_id: params[0],
+        device_id: params[1],
+        token_hash: params[2],
+        manual_code_hash: params[3],
+        expires_at: params[4],
+        used_at: null,
+        revoked_at: null,
+        created_at: new Date(),
+      };
+      state.devicePairingTokens.push(t);
+      return { rows: [t] };
+    }
+
+    if (s.startsWith('INSERT INTO device_activity_history')) {
+      state.deviceActivity.push({
+        id: crypto.randomUUID(),
+        organization_id: params[0],
+        location_id: params[1],
+        device_id: params[2],
+        activity_type: params[3],
+        details: JSON.parse(params[4]),
+        created_at: new Date(),
+      });
+      return { rows: [] };
+    }
+
+    if (s.includes('FROM device_pairing_tokens dpt JOIN devices d')) {
+      const isToken = s.includes('dpt.token_hash = $1');
+      const t = state.devicePairingTokens.find((x) => (isToken ? x.token_hash === params[0] : x.manual_code_hash === params[0]));
+      if (!t) return { rows: [] };
+      const d = state.devices.find((x) => x.id === t.device_id);
+      const o = state.organizations.find((x) => x.id === d.organization_id);
+      const l = state.locations.find((x) => x.id === d.location_id);
+      return {
+        rows: [{
+          ...t,
+          organization_id: d.organization_id,
+          location_id: d.location_id,
+          device_name: d.device_name,
+          device_mode: d.device_mode,
+          device_status: d.status,
+          organization_name: o?.name,
+          store_name: l?.store_name,
+          store_number: l?.store_number,
+        }],
+      };
+    }
+
+    if (s.startsWith('UPDATE device_pairing_tokens SET used_at = NOW()')) {
+      const t = state.devicePairingTokens.find((x) => x.id === params[0]);
+      if (t) t.used_at = new Date();
+      return { rows: [] };
+    }
+
+    if (s.startsWith('UPDATE device_pairing_tokens SET revoked_at = NOW()')) {
+      const t = state.devicePairingTokens.find((x) => x.id === params[1] && x.organization_id === params[2] && !x.used_at);
+      if (t) t.revoked_at = new Date();
+      return { rows: t ? [{ id: t.id, device_id: t.device_id }] : [] };
+    }
+
+    if (s.startsWith("UPDATE devices SET status = 'active'")) {
+      const d = state.devices.find((x) => x.id === params[2]);
+      if (d) {
+        d.status = 'active';
+        d.device_token_hash = params[0];
+        d.device_identifier = params[1] || d.device_identifier;
+        d.last_seen_at = new Date();
+      }
+      return { rows: d ? [d] : [] };
+    }
+
+    if (s.includes('FROM devices d JOIN locations l ON l.id = d.location_id JOIN organizations o')) {
+      const d = state.devices.find((x) => x.id === params[0]);
+      if (!d) return { rows: [] };
+      const l = state.locations.find((x) => x.id === d.location_id && x.is_active);
+      const o = state.organizations.find((x) => x.id === d.organization_id && x.is_active);
+      if (!l || !o) return { rows: [] };
+      return { rows: [{ ...d, store_name: l.store_name, store_number: l.store_number, organization_name: o.name }] };
+    }
+
+    if (s.startsWith('UPDATE devices SET last_seen_at = NOW()')) {
+      return { rows: [] };
+    }
+
+    if (s.startsWith('UPDATE devices SET last_sync_at = NOW()')) {
+      const d = state.devices.find((x) => x.id === params[0]);
+      if (d) d.last_sync_at = new Date();
+      return { rows: [] };
+    }
+
+    if (s.startsWith("UPDATE devices SET status = 'revoked'")) {
+      const d = state.devices.find((x) => x.id === params[2] && x.organization_id === params[3]);
+      if (d) {
+        d.status = 'revoked';
+        d.device_token_hash = null;
+        d.revoked_at = new Date();
+        d.revoked_reason = params[1];
+      }
+      return { rows: d ? [d] : [] };
+    }
+
+    if (s.includes('FROM devices d JOIN locations l ON l.id = d.location_id WHERE d.organization_id = $1')) {
+      return {
+        rows: state.devices
+          .filter((d) => d.organization_id === params[0] && (!params[1] || d.location_id === params[1]))
+          .map((d) => {
+            const l = state.locations.find((x) => x.id === d.location_id);
+            return { ...d, store_name: l?.store_name, store_number: l?.store_number };
+          }),
+      };
+    }
+
+    if (s.includes('FROM sync_operations WHERE operation_id = $1')) {
+      const op = state.syncOperations.find((x) => x.operation_id === params[0]);
+      return { rows: op ? [op] : [] };
+    }
+
+    if (s.startsWith('INSERT INTO sync_operations')) {
+      if (!state.syncOperations.some((x) => x.operation_id === params[0])) {
+        state.syncOperations.push({
+          operation_id: params[0],
+          organization_id: params[1],
+          location_id: params[2],
+          device_id: params[3],
+          staff_id: params[4],
+          status: 'synced',
+          result_record_id: params[6],
+        });
+      }
+      return { rows: [] };
+    }
+
+    if (s.includes('SELECT id, first_name, last_name, initials, is_active FROM staff WHERE id = $1')) {
+      const st = state.staff.find((x) => x.id === params[0] && x.organization_id === params[1]);
+      return { rows: st ? [st] : [] };
+    }
+
+    if (s.includes('SELECT id, is_active FROM staff WHERE id = $1 AND organization_id = $2')) {
+      const st = state.staff.find((x) => x.id === params[0] && x.organization_id === params[1]);
+      return { rows: st ? [st] : [] };
+    }
+
+    if (s.includes('SELECT id FROM staff WHERE id = $1 AND organization_id = $2')) {
+      const st = state.staff.find((x) => x.id === params[0] && x.organization_id === params[1]);
+      return { rows: st ? [{ id: st.id }] : [] };
+    }
+
+    if (s.startsWith('UPDATE staff SET first_name = $1')) {
+      const st = state.staff.find((x) => x.id === params[3] && x.organization_id === params[4]);
+      if (st) {
+        st.first_name = params[0];
+        st.last_name = params[1];
+        st.initials = params[2];
+      }
+      return { rows: st ? [st] : [] };
+    }
+
+    if (s.startsWith('UPDATE staff SET pin_hash = $1')) {
+      const st = state.staff.find((x) => x.id === params[1] && x.organization_id === params[2]);
+      if (st) { st.pin_hash = params[0]; }
+      return { rows: st ? [st] : [] };
+    }
+
+    if (s.startsWith('UPDATE staff SET is_active = $1')) {
+      const st = state.staff.find((x) => x.id === params[1] && x.organization_id === params[2]);
+      if (st) { st.is_active = params[0]; }
+      return { rows: st ? [st] : [] };
+    }
+
+    if (s.startsWith('UPDATE staff_location_assignments SET is_active = FALSE')) {
+      state.staffLocations.filter((a) => a.staff_id === params[0] && a.organization_id === params[1]).forEach((a) => { a.is_active = false; });
+      return { rows: [] };
+    }
+
+    if (s.startsWith('INSERT INTO staff_location_assignments')) {
+      const existing = state.staffLocations.find((a) => a.staff_id === params[1] && a.location_id === params[2]);
+      if (existing) {
+        existing.role_key = params[3];
+        existing.is_active = true;
+      } else {
+        state.staffLocations.push({ id: crypto.randomUUID(), organization_id: params[0], staff_id: params[1], location_id: params[2], role_key: params[3], is_active: true });
+      }
+      return { rows: [] };
+    }
+
+    if (s.includes('SELECT DISTINCT s.id, s.pin_hash FROM staff s')) {
+      const orgId = params[0];
+      const excludeStaffId = params[1];
+      const myLocs = new Set(state.staffLocations.filter((a) => a.staff_id === excludeStaffId && a.is_active).map((a) => a.location_id));
+      const rows = state.staff.filter((st) => {
+        if (st.organization_id !== orgId || st.id === excludeStaffId || !st.is_active || !st.pin_hash) return false;
+        return state.staffLocations.some((a) => a.staff_id === st.id && a.is_active && myLocs.has(a.location_id));
+      });
+      return { rows };
+    }
+
+    if (s.includes('FROM staff s LEFT JOIN staff_location_assignments')) {
+      const rows = state.staff
+        .filter((st) => st.organization_id === params[0])
+        .map((st) => ({
+          ...st,
+          assignments: state.staffLocations
+            .filter((a) => a.staff_id === st.id && a.is_active)
+            .map((a) => {
+              const l = state.locations.find((loc) => loc.id === a.location_id);
+              return { location_id: a.location_id, role_key: a.role_key, store_name: l?.store_name || '' };
+            }),
+        }));
+      return { rows };
+    }
+
+    if (s.includes('FROM staff s JOIN staff_location_assignments sla') && s.includes('s.pin_hash IS NOT NULL')) {
+      // Used by both listSharedDeviceStaff and authPinByDevice / PIN uniqueness check
+      const orgId = params[0];
+      const locId = params[1];
+      const rows = state.staff
+        .filter((st) => {
+          if (st.organization_id !== orgId || !st.is_active || !st.pin_hash) return false;
+          return state.staffLocations.some((a) => a.staff_id === st.id && a.location_id === locId && a.is_active);
+        })
+        .map((st) => {
+          const sla = state.staffLocations.find((a) => a.staff_id === st.id && a.location_id === locId && a.is_active);
+          return {
+            id: st.id,
+            first_name: st.first_name,
+            last_name: st.last_name,
+            initials: st.initials,
+            pin_hash: s.includes('s.pin_hash') && !s.includes('s.id, s.first_name, s.last_name, s.initials, sla.role_key') ? st.pin_hash : undefined,
+            role_key: sla?.role_key || 'staff',
+          };
+        });
+      return { rows };
+    }
+
+    if (s.includes('SELECT s.id FROM staff s JOIN staff_location_assignments sla')) {
+      const st = state.staff.find((x) => x.id === params[0] && x.organization_id === params[1] && x.is_active);
+      const sla = st && state.staffLocations.find((a) => a.staff_id === st.id && a.location_id === params[2] && a.is_active);
+      return { rows: sla ? [{ id: st.id }] : [] };
     }
 
     if (s.includes('FROM devices WHERE id = $1 AND organization_id = $2 AND location_id = $3')) {

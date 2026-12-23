@@ -16,3 +16,9 @@ If an Owner account is locked out or credentials are lost:
 2. Rotate `SESSION_SECRET` in `.env` if session compromise is suspected.
 3. Use a verified PostgreSQL administrative session inside the `qsr_ops_dev` / `qsr_ops_prod` container to reset the owner's `password_hash` (generated with `bcryptjs`) or clear `auth_rate_limits`, and record a manual recovery note.
 4. Never re-open `/setup` on an initialized production database.
+
+## Milestone 3 Offline & Device Security
+
+- **Pairing Tokens**: Stored as SHA-256 hashes in `device_pairing_tokens`; single-use, time-bounded, rate-limited, and revocable.
+- **Offline Identity Limitations**: Plaintext PINs, password hashes, and privileged Owner credentials are NEVER stored in IndexedDB or `localStorage`. Offline submissions rely on the paired device credential and previously selected staff identity, and are revalidated server-side upon sync (unrecognized or revoked identities are marked `ACTION REQUIRED` without discarding data).
+- **Device Revocation**: Revoking a device clears `device_token_hash`, blocks future sync (`403 DEVICE_REVOKED`), and preserves pending offline records on the tablet for administrative review.

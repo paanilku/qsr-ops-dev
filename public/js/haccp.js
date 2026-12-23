@@ -152,11 +152,65 @@ document.addEventListener('DOMContentLoaded', () => {
         followUpRequired: document.getElementById('ca-followup')?.checked || false,
       };
     }
+    const submitForm = document.getElementById('haccp-submit-form');
+    const isKitchenMode = submitForm?.dataset.submissionContext === 'kitchen';
+    const extraHeaders = {};
+
+    if (isKitchenMode) {
+      const staff = window.QSROffline ? window.QSROffline.getActiveStaffIdentity() : null;
+      if (!staff) {
+        if (window.QSROffline) window.QSROffline.saveLocalDraft(body);
+        window.QSROps.showToast(
+          'Identify Staff First: Valid staff PIN identification is required. Your reading has been saved as a local draft.',
+          'error'
+        );
+        return;
+      }
+      body.submissionContext = 'kitchen';
+      extraHeaders['X-Device-Id'] = localStorage.getItem('qsr_device_id') || '';
+      extraHeaders['X-Device-Credential'] = localStorage.getItem('qsr_device_cred') || '';
+    }
+
     try {
+      if (!navigator.onLine && window.QSROffline) {
+        const staff = window.QSROffline.getActiveStaffIdentity();
+        if (!staff) {
+          window.QSROffline.saveLocalDraft(body);
+          throw new Error('Identify Staff First: Valid staff PIN identification is required. Your reading has been saved as a local draft.');
+        }
+        const tpl = getSelectedTemplate();
+        if (!tpl) throw new Error('Select a valid cached template before submitting offline.');
+        const status = window.QSROffline.evaluateOfflineThreshold(body.reading, body.unit, tpl.schema_definition);
+        if (status === 'OUT_OF_RANGE' && (!body.correctiveAction || !body.correctiveAction.description)) {
+          throw new Error('Out-of-range temperature requires a corrective action description.');
+        }
+        await window.QSROffline.queueOperation({
+          organizationId: localStorage.getItem('qsr_org_id'),
+          locationId: body.locationId,
+          staffId: staff.staffId,
+          deviceId: localStorage.getItem('qsr_device_id'),
+          templateId: tpl.id,
+          templateVersion: tpl.version_number,
+          templateName: tpl.name,
+          reading: body.reading,
+          unit: body.unit,
+          notes: body.notes,
+          correctiveAction: body.correctiveAction || null,
+          captureTimestamp: body.clientCapturedAt,
+        });
+        window.QSROffline.clearLocalDraft();
+        window.QSROps.showToast(`SAVED ON DEVICE (${status}) — PENDING SYNC`, 'warning');
+        e.target.reset();
+        if (caSection) caSection.style.display = 'none';
+        return;
+      }
+
       const res = await window.QSROps.apiFetch('/api/haccp/logs', {
         method: 'POST',
+        headers: extraHeaders,
         body: JSON.stringify(body),
       });
+      if (window.QSROffline) window.QSROffline.clearLocalDraft();
       window.QSROps.showToast(`Temperature logged: ${res.logEntry.result_status}`, 'success');
       e.target.reset();
       if (caSection) caSection.style.display = 'none';

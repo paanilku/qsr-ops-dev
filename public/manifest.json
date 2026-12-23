@@ -1,0 +1,19 @@
+{
+  "name": "QSR Operations",
+  "short_name": "QSR Ops",
+  "description": "Multi-location restaurant food safety and operations management platform.",
+  "start_url": "/kitchen",
+  "scope": "/",
+  "display": "standalone",
+  "orientation": "any",
+  "background_color": "#F8FAFC",
+  "theme_color": "#DC2626",
+  "icons": [
+    {
+      "src": "/icons/icon.svg",
+      "sizes": "192x192 512x512",
+      "type": "image/svg+xml",
+      "purpose": "any maskable"
+    }
+  ]
+}

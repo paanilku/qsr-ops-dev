@@ -11,6 +11,7 @@ const {
 const {
   hashPassword,
   hashPin,
+  verifyPin,
   validatePasswordStrength,
   validatePinFormat,
   slugify,
@@ -278,6 +279,27 @@ router.post('/api/staff', requireAuth, requireRole(['owner', 'gm']), async (req,
     if (pin) {
       const pinCheck = validatePinFormat(pin);
       if (!pinCheck.valid) return res.status(400).json({ error: pinCheck.reason });
+
+      // Enforce unique PINs within each assigned location
+      const pool = getPool();
+      for (const a of assignments) {
+        const { rows: existingPins } = await pool.query(
+          `SELECT s.id, s.pin_hash
+           FROM staff s
+           JOIN staff_location_assignments sla ON sla.staff_id = s.id
+           WHERE s.organization_id = $1 AND sla.location_id = $2
+             AND s.is_active = TRUE AND sla.is_active = TRUE AND s.pin_hash IS NOT NULL`,
+          [orgId, a.locationId]
+        );
+        for (const row of existingPins) {
+          if (await verifyPin(pin, row.pin_hash)) {
+            return res.status(409).json({
+              error: 'This 4-digit PIN is already assigned to another active employee at this location.',
+            });
+          }
+        }
+      }
+
       pinHash = await hashPin(pin);
     }
 
@@ -381,8 +403,31 @@ router.post('/api/staff/:staffId/reset-pin', requireAuth, requireRole(['owner', 
       return res.status(400).json({ error: pinCheck.reason });
     }
 
-    const pinHash = await hashPin(pin);
     const pool = getPool();
+    // Enforce unique PINs within any location this staff member is assigned to
+    const { rows: peerPins } = await pool.query(
+      `SELECT DISTINCT s.id, s.pin_hash
+       FROM staff s
+       JOIN staff_location_assignments sla ON sla.staff_id = s.id
+       WHERE s.organization_id = $1
+         AND s.id != $2
+         AND s.is_active = TRUE
+         AND sla.is_active = TRUE
+         AND s.pin_hash IS NOT NULL
+         AND sla.location_id IN (
+           SELECT location_id FROM staff_location_assignments WHERE staff_id = $2 AND is_active = TRUE
+         )`,
+      [orgId, staffId]
+    );
+    for (const row of peerPins) {
+      if (await verifyPin(pin, row.pin_hash)) {
+        return res.status(409).json({
+          error: 'This 4-digit PIN is already assigned to another active employee at this location.',
+        });
+      }
+    }
+
+    const pinHash = await hashPin(pin);
     const { rows } = await pool.query(
       `UPDATE staff
        SET pin_hash = $1, pin_updated_at = NOW(), updated_at = NOW()
@@ -396,6 +441,7 @@ router.post('/api/staff/:staffId/reset-pin', requireAuth, requireRole(['owner', 
     }
 
     await pool.query('DELETE FROM auth_rate_limits WHERE rate_key = $1', [`pin:${orgId}:${staffId}`]);
+    await pool.query("DELETE FROM user_sessions WHERE sess->>'staffId' = $1", [staffId]).catch(() => {});
 
     await recordAuditEvent(pool, {
       organizationId: orgId,
@@ -407,6 +453,184 @@ router.post('/api/staff/:staffId/reset-pin', requireAuth, requireRole(['owner', 
     });
 
     return res.json({ message: 'Staff PIN reset successfully.', staff: rows[0] });
+  } catch (err) {
+    return next(err);
+  }
+});
+
+router.patch('/api/staff/:staffId', requireAuth, requireOwner(), async (req, res, next) => {
+  try {
+    const orgId = req.auth.activeOrg.organization_id;
+    const { staffId } = req.params;
+    const { firstName, lastName, initials } = req.body || {};
+
+    if (!firstName || !lastName || !initials) {
+      return res.status(400).json({ error: 'First name, last name, and initials are required.' });
+    }
+
+    const updated = await withTransaction(async (client) => {
+      const { rows: prevRows } = await client.query(
+        'SELECT id, first_name, last_name, initials, is_active FROM staff WHERE id = $1 AND organization_id = $2',
+        [staffId, orgId]
+      );
+      if (prevRows.length === 0) return null;
+
+      const { rows } = await client.query(
+        `UPDATE staff
+         SET first_name = $1,
+             last_name = $2,
+             initials = $3,
+             updated_at = NOW()
+         WHERE id = $4 AND organization_id = $5
+         RETURNING id, organization_id, user_id, first_name, last_name, initials, email, is_active, updated_at`,
+        [
+          String(firstName).trim(),
+          String(lastName).trim(),
+          String(initials).trim().toUpperCase().slice(0, 10),
+          staffId,
+          orgId,
+        ]
+      );
+
+      await recordAuditEvent(client, {
+        organizationId: orgId,
+        targetTable: 'staff',
+        targetRecordId: staffId,
+        actionType: 'STAFF_UPDATED',
+        originalValues: prevRows[0],
+        newValues: rows[0],
+        actorUserId: req.auth.user.id,
+      });
+
+      return rows[0];
+    });
+
+    if (!updated) {
+      return res.status(404).json({ error: 'Staff member not found in active organization.' });
+    }
+    return res.json({ staff: updated });
+  } catch (err) {
+    return next(err);
+  }
+});
+
+router.put('/api/staff/:staffId/assignments', requireAuth, requireOwner(), async (req, res, next) => {
+  try {
+    const orgId = req.auth.activeOrg.organization_id;
+    const { staffId } = req.params;
+    const { assignments = [] } = req.body || {};
+
+    if (!Array.isArray(assignments)) {
+      return res.status(400).json({ error: 'assignments must be an array.' });
+    }
+
+    const validRoles = new Set(['owner', 'gm', 'lead', 'staff', 'viewer']);
+    for (const a of assignments) {
+      if (!a.locationId || !validRoles.has(a.roleKey)) {
+        return res.status(400).json({ error: 'Each assignment requires a valid locationId and roleKey.' });
+      }
+    }
+
+    const updated = await withTransaction(async (client) => {
+      const { rows: staffRows } = await client.query(
+        'SELECT id FROM staff WHERE id = $1 AND organization_id = $2',
+        [staffId, orgId]
+      );
+      if (staffRows.length === 0) return null;
+
+      for (const a of assignments) {
+        const { rows: locCheck } = await client.query(
+          'SELECT id FROM locations WHERE id = $1 AND organization_id = $2',
+          [a.locationId, orgId]
+        );
+        if (locCheck.length === 0) {
+          throw Object.assign(new Error('Cross-organization or invalid location assignment denied.'), { status: 403 });
+        }
+      }
+
+      await client.query(
+        'UPDATE staff_location_assignments SET is_active = FALSE, updated_at = NOW() WHERE staff_id = $1 AND organization_id = $2',
+        [staffId, orgId]
+      );
+
+      for (const a of assignments) {
+        await client.query(
+          `INSERT INTO staff_location_assignments (organization_id, staff_id, location_id, role_key, is_active)
+           VALUES ($1, $2, $3, $4, TRUE)
+           ON CONFLICT (staff_id, location_id)
+           DO UPDATE SET role_key = EXCLUDED.role_key, is_active = TRUE, updated_at = NOW()`,
+          [orgId, staffId, a.locationId, a.roleKey]
+        );
+      }
+
+      await recordAuditEvent(client, {
+        organizationId: orgId,
+        targetTable: 'staff_location_assignments',
+        targetRecordId: staffId,
+        actionType: 'STAFF_ASSIGNMENTS_UPDATED',
+        newValues: { assignments },
+        actorUserId: req.auth.user.id,
+      });
+
+      return assignments;
+    });
+
+    if (!updated) {
+      return res.status(404).json({ error: 'Staff member not found in active organization.' });
+    }
+    return res.json({ staffId, assignments: updated });
+  } catch (err) {
+    if (err.status) return res.status(err.status).json({ error: err.message });
+    return next(err);
+  }
+});
+
+router.patch('/api/staff/:staffId/status', requireAuth, requireOwner(), async (req, res, next) => {
+  try {
+    const orgId = req.auth.activeOrg.organization_id;
+    const { staffId } = req.params;
+    const { isActive } = req.body || {};
+
+    if (typeof isActive !== 'boolean') {
+      return res.status(400).json({ error: 'isActive (boolean) is required.' });
+    }
+
+    const updated = await withTransaction(async (client) => {
+      const { rows: prevRows } = await client.query(
+        'SELECT id, is_active FROM staff WHERE id = $1 AND organization_id = $2',
+        [staffId, orgId]
+      );
+      if (prevRows.length === 0) return null;
+
+      const { rows } = await client.query(
+        `UPDATE staff
+         SET is_active = $1, updated_at = NOW()
+         WHERE id = $2 AND organization_id = $3
+         RETURNING id, first_name, last_name, initials, is_active, updated_at`,
+        [isActive, staffId, orgId]
+      );
+
+      if (!isActive) {
+        await client.query("DELETE FROM user_sessions WHERE sess->>'staffId' = $1", [staffId]).catch(() => {});
+      }
+
+      await recordAuditEvent(client, {
+        organizationId: orgId,
+        targetTable: 'staff',
+        targetRecordId: staffId,
+        actionType: isActive ? 'STAFF_ACTIVATED' : 'STAFF_DEACTIVATED',
+        originalValues: { is_active: prevRows[0].is_active },
+        newValues: { is_active: isActive },
+        actorUserId: req.auth.user.id,
+      });
+
+      return rows[0];
+    });
+
+    if (!updated) {
+      return res.status(404).json({ error: 'Staff member not found in active organization.' });
+    }
+    return res.json({ staff: updated });
   } catch (err) {
     return next(err);
   }
