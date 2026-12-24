@@ -16,6 +16,7 @@ test('SQL migrations exist in ordered sequence', () => {
     '004_milestone2_operational_core.sql',
     '005_milestone3_devices_offline.sql',
     '006_milestone4_reporting_permissions.sql',
+    '007_milestone45_digital_forms_foundation.sql',
   ]);
 });
 
@@ -83,4 +84,32 @@ test('006_milestone4_reporting_permissions.sql is additive, seeds inspector & gm
   assert.match(sql, /UPDATE modules SET is_implemented = TRUE WHERE module_key = 'inspector_pdf'/);
   assert.match(sql, /CREATE INDEX IF NOT EXISTS idx_log_entries_org_loc_received/);
   assert.match(sql, /CREATE INDEX IF NOT EXISTS idx_audit_org_ts/);
+});
+
+test('007_milestone45_digital_forms_foundation.sql is additive, enforces composite tenant FKs, and creates form tables', () => {
+  const sql = fs.readFileSync(path.join(MIGRATIONS_DIR, '007_milestone45_digital_forms_foundation.sql'), 'utf8');
+  assert.doesNotMatch(sql, /\bDROP TABLE\b/i);
+  assert.doesNotMatch(sql, /\bTRUNCATE\b/i);
+  assert.doesNotMatch(sql, /\bDELETE FROM\b/i);
+
+  for (const tbl of ['form_instances', 'form_signatures', 'reminder_rules', 'reminder_events']) {
+    assert.match(sql, new RegExp(`CREATE TABLE IF NOT EXISTS ${tbl}\\b`), `Missing table: ${tbl}`);
+  }
+  assert.match(sql, /uq_locations_id_org/);
+  assert.match(sql, /uq_template_versions_id_tpl_org/);
+  assert.match(sql, /uq_org_memberships_user_org/);
+  assert.match(sql, /uq_staff_loc_staff_loc_org/);
+  assert.match(sql, /uq_form_instances_active_schedule/);
+  assert.match(sql, /uq_form_sig_current_manager_period/);
+  assert.match(sql, /fk_form_sig_actor_user_org/);
+  assert.match(sql, /fk_form_sig_actor_staff_loc/);
+  assert.match(sql, /uq_reminder_events_dedup/);
+  assert.match(sql, /follow_up_log_entry_id/);
+  assert.doesNotMatch(sql, /follow_up_reading/i);
+  assert.doesNotMatch(sql, /follow_up_staff_id/i);
+  assert.doesNotMatch(sql, /follow_up_at/i);
+  assert.doesNotMatch(sql, /ON DELETE SET NULL/i);
+  assert.doesNotMatch(sql, /ON DELETE CASCADE/i);
+  assert.match(sql, /'forms\.submit'/);
+  assert.match(sql, /'forms\.approve'/);
 });

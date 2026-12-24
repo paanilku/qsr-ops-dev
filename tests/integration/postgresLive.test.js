@@ -32,6 +32,7 @@ test('Live PostgreSQL: migrations, audit immutability, offline sync integrity, i
       '004_milestone2_operational_core.sql',
       '005_milestone3_devices_offline.sql',
       '006_milestone4_reporting_permissions.sql',
+      '007_milestone45_digital_forms_foundation.sql',
     ]);
 
     // Verify Inspector role, GM audit.view, and inspector_pdf module in live PostgreSQL
@@ -213,6 +214,259 @@ test('Live PostgreSQL: migrations, audit immutability, offline sync integrity, i
       () => processSyncBatch({ device: revokedDev, operations: [] }),
       /revoked/i
     );
+
+    // 8. Migration 007 constraints: permissions, form_instances, AM/PM signatures, reminder dedup, and follow-up linkage
+    const formPerms = (await pool.query(
+      `SELECT role_key, permission_key FROM role_permissions WHERE permission_key IN ('forms.submit', 'forms.approve') ORDER BY role_key, permission_key`
+    )).rows;
+    assert.ok(formPerms.some((r) => r.role_key === 'owner' && r.permission_key === 'forms.approve'));
+    assert.ok(formPerms.some((r) => r.role_key === 'gm' && r.permission_key === 'forms.approve'));
+    assert.ok(formPerms.some((r) => r.role_key === 'staff' && r.permission_key === 'forms.submit'));
+    assert.ok(!formPerms.some((r) => r.role_key === 'staff' && r.permission_key === 'forms.approve'));
+    assert.ok(!formPerms.some((r) => r.role_key === 'inspector'));
+
+    const verId = (await pool.query(
+      'SELECT id FROM template_versions WHERE template_id = $1 ORDER BY version_number DESC LIMIT 1',
+      [tpl.id]
+    )).rows[0].id;
+
+    // Verify composite template/version FK constraint exists and is validated on form_instances
+    const fkCheck = (await pool.query(
+      `SELECT conname, convalidated
+       FROM pg_constraint
+       WHERE conname = 'fk_form_instances_ver_tpl_org'
+         AND conrelid = 'form_instances'::regclass`
+    )).rows;
+    assert.equal(
+      fkCheck.length,
+      1,
+      'Missing fk_form_instances_ver_tpl_org (if using docker compose --profile test, recreate db_test with: docker compose --profile test down)'
+    );
+    assert.equal(fkCheck[0].convalidated, true, 'fk_form_instances_ver_tpl_org must be validated');
+
+    const formInstId = (await pool.query(
+      `INSERT INTO form_instances (
+         organization_id, location_id, template_id, template_version_id,
+         period_type, period_start_date, period_end_date, status, created_by_user_id
+       ) VALUES ($1, $2, $3, $4, 'DAILY', '2026-12-23', '2026-12-23', 'IN_PROGRESS', $5)
+       RETURNING id`,
+      [orgId, locId, tpl.id, verId, userId]
+    )).rows[0].id;
+
+    // Duplicate active schedule rejected
+    await assert.rejects(
+      () => pool.query(
+        `INSERT INTO form_instances (
+           organization_id, location_id, template_id, template_version_id,
+           period_type, period_start_date, period_end_date, status, created_by_user_id
+         ) VALUES ($1, $2, $3, $4, 'DAILY', '2026-12-23', '2026-12-23', 'OPEN', $5)`,
+        [orgId, locId, tpl.id, verId, userId]
+      ),
+      /uq_form_instances_active_schedule|unique/i
+    );
+
+    // Cross-org location reference rejected by composite FK
+    const otherOrgId = (await pool.query(
+      `INSERT INTO organizations (name, slug, timezone) VALUES ('Other Org', $1, 'UTC') RETURNING id`,
+      [`other-org-${Date.now()}`]
+    )).rows[0].id;
+    await assert.rejects(
+      () => pool.query(
+        `INSERT INTO form_instances (
+           organization_id, location_id, template_id, template_version_id,
+           period_type, period_start_date, period_end_date, status, created_by_user_id
+         ) VALUES ($1, $2, $3, $4, 'DAILY', '2026-12-24', '2026-12-24', 'OPEN', $5)`,
+        [otherOrgId, locId, tpl.id, verId, userId]
+      ),
+      /fk_form_instances_loc_org|foreign key/i
+    );
+
+    // Cross-template version reference rejected (Template A + Version of Template B)
+    const tplB = await createTemplate({
+      organizationId: orgId,
+      name: 'Other Template B',
+      category: 'REFRIGERATION',
+      schemaDefinition: { measurementType: 'REFRIGERATION', unit: 'C', threshold: { mode: 'MAXIMUM', max: 4 } },
+      actorUserId: userId,
+    });
+    await publishTemplate({ organizationId: orgId, templateId: tplB.id, actorUserId: userId });
+    const verBId = (await pool.query(
+      'SELECT id FROM template_versions WHERE template_id = $1 ORDER BY version_number DESC LIMIT 1',
+      [tplB.id]
+    )).rows[0].id;
+
+    await assert.rejects(
+      () => pool.query(
+        `INSERT INTO form_instances (
+           organization_id, location_id, template_id, template_version_id,
+           period_type, period_start_date, period_end_date, status, created_by_user_id
+         ) VALUES ($1, $2, $3, $4, 'DAILY', '2026-12-25', '2026-12-25', 'OPEN', $5)`,
+        [orgId, locId, tpl.id, verBId, userId]
+      ),
+      /fk_form_instances_ver_tpl_org|foreign key/i
+    );
+
+    // Valid template B + version B pairing succeeds and existing legitimate formInstId remains valid
+    const formInstBId = (await pool.query(
+      `INSERT INTO form_instances (
+         organization_id, location_id, template_id, template_version_id,
+         period_type, period_start_date, period_end_date, status, created_by_user_id
+       ) VALUES ($1, $2, $3, $4, 'DAILY', '2026-12-25', '2026-12-25', 'OPEN', $5)
+       RETURNING id`,
+      [orgId, locId, tplB.id, verBId, userId]
+    )).rows[0].id;
+    assert.ok(formInstBId);
+    const existingStillValid = (await pool.query(
+      'SELECT id, template_id, template_version_id FROM form_instances WHERE id = $1',
+      [formInstId]
+    )).rows[0];
+    assert.equal(existingStillValid.template_id, tpl.id);
+    assert.equal(existingStillValid.template_version_id, verId);
+
+    // Draft template version remains 'draft' while published version became 'published'
+    const draftTpl = await createTemplate({
+      organizationId: orgId,
+      name: 'Draft Only Template',
+      category: 'REFRIGERATION',
+      schemaDefinition: { measurementType: 'REFRIGERATION', unit: 'C', threshold: { mode: 'MAXIMUM', max: 4 } },
+      actorUserId: userId,
+    });
+    const draftVerStatus = (await pool.query(
+      'SELECT status FROM template_versions WHERE template_id = $1',
+      [draftTpl.id]
+    )).rows[0].status;
+    assert.equal(draftVerStatus, 'draft');
+
+    // Independent AM and PM manager approvals coexist; duplicate active AM rejected; cross-org/cross-loc actor rejected
+    const hashA = 'a'.repeat(64);
+    const hashB = 'b'.repeat(64);
+    await pool.query(
+      `INSERT INTO form_signatures (
+         organization_id, location_id, form_instance_id, template_version_id,
+         signature_role, period_key, actor_user_id, actor_role_key, decision, document_hash
+       ) VALUES ($1, $2, $3, $4, 'MANAGER_APPROVAL', 'AM', $5, 'owner', 'APPROVED', $6)`,
+      [orgId, locId, formInstId, verId, userId, hashA]
+    );
+    await pool.query(
+      `INSERT INTO form_signatures (
+         organization_id, location_id, form_instance_id, template_version_id,
+         signature_role, period_key, actor_user_id, actor_role_key, decision, document_hash
+       ) VALUES ($1, $2, $3, $4, 'MANAGER_APPROVAL', 'PM', $5, 'owner', 'APPROVED', $6)`,
+      [orgId, locId, formInstId, verId, userId, hashB]
+    );
+    await assert.rejects(
+      () => pool.query(
+        `INSERT INTO form_signatures (
+           organization_id, location_id, form_instance_id, template_version_id,
+           signature_role, period_key, actor_user_id, actor_role_key, decision, document_hash
+         ) VALUES ($1, $2, $3, $4, 'MANAGER_APPROVAL', 'AM', $5, 'owner', 'APPROVED', $6)`,
+        [orgId, locId, formInstId, verId, userId, hashA]
+      ),
+      /uq_form_sig_current_manager_period|unique/i
+    );
+
+    // Cross-org user signer & cross-location staff signer rejected
+    const otherUserId = (await pool.query(
+      `INSERT INTO users (email, password_hash, first_name, last_name, initials)
+       VALUES ($1, $2, 'Other', 'User', 'OU') RETURNING id`,
+      [`other-user-${Date.now()}@test.local`, await hashPassword('StrongPassword123!')]
+    )).rows[0].id;
+    await pool.query(
+      `INSERT INTO organization_memberships (organization_id, user_id, role_key) VALUES ($1, $2, 'owner')`,
+      [otherOrgId, otherUserId]
+    );
+    await assert.rejects(
+      () => pool.query(
+        `INSERT INTO form_signatures (
+           organization_id, location_id, form_instance_id, template_version_id,
+           signature_role, period_key, actor_user_id, actor_role_key, decision, document_hash
+         ) VALUES ($1, $2, $3, $4, 'MANAGER_APPROVAL', 'WEEKLY', $5, 'owner', 'APPROVED', $6)`,
+        [orgId, locId, formInstId, verId, otherUserId, hashA]
+      ),
+      /fk_form_sig_actor_user_org|foreign key/i
+    );
+
+    const loc2Id = (await pool.query(
+      `INSERT INTO locations (organization_id, store_name, store_number, timezone)
+       VALUES ($1, 'Second Store', 'S-2', 'UTC') RETURNING id`,
+      [orgId]
+    )).rows[0].id;
+    await assert.rejects(
+      () => pool.query(
+        `INSERT INTO form_signatures (
+           organization_id, location_id, form_instance_id, template_version_id,
+           signature_role, period_key, actor_staff_id, actor_role_key, decision, document_hash
+         ) VALUES ($1, $2, $3, $4, 'EMPLOYEE_ATTESTATION', 'AM', $5, 'staff', 'ATTESTED', $6)`,
+        [orgId, loc2Id, formInstId, verId, staffId, hashA]
+      ),
+      /fk_form_sig_instance_ver|fk_form_sig_actor_staff_loc|foreign key/i
+    );
+
+    // Reminder deduplication & ON DELETE RESTRICT historical preservation
+    const ruleId = (await pool.query(
+      `INSERT INTO reminder_rules (
+         organization_id, location_id, template_id, template_version_id,
+         rule_key, period_key, reminder_type, cadence, trigger_time_local, due_time_local, applicable_role
+       ) VALUES ($1, $2, $3, $4, 'cook_check', 'AM', 'DUE', 'DAILY', '12:30', '13:00', 'staff')
+       RETURNING id`,
+      [orgId, locId, tpl.id, verId]
+    )).rows[0].id;
+    await pool.query(
+      `INSERT INTO reminder_events (
+         organization_id, location_id, form_instance_id, reminder_rule_id,
+         scheduled_occurrence, period_key, reminder_stage
+       ) VALUES ($1, $2, $3, $4, '2026-12-23', 'AM', 'DUE')`,
+      [orgId, locId, formInstId, ruleId]
+    );
+    await pool.query(
+      `INSERT INTO reminder_events (
+         organization_id, location_id, form_instance_id, reminder_rule_id,
+         scheduled_occurrence, period_key, reminder_stage
+       ) VALUES ($1, $2, $3, $4, '2026-12-23', 'PM', 'DUE')`,
+      [orgId, locId, formInstId, ruleId]
+    );
+    await assert.rejects(
+      () => pool.query(
+        `INSERT INTO reminder_events (
+           organization_id, location_id, form_instance_id, reminder_rule_id,
+           scheduled_occurrence, period_key, reminder_stage
+         ) VALUES ($1, $2, $3, $4, '2026-12-23', 'AM', 'DUE')`,
+        [orgId, locId, formInstId, ruleId]
+      ),
+      /uq_reminder_events_dedup|unique/i
+    );
+
+    // Published template version & reminder rule with events cannot be deleted (ON DELETE RESTRICT)
+    await assert.rejects(
+      () => pool.query('DELETE FROM template_versions WHERE id = $1', [verId]),
+      /foreign key|restrict/i
+    );
+    await assert.rejects(
+      () => pool.query('DELETE FROM reminder_rules WHERE id = $1', [ruleId]),
+      /foreign key|restrict/i
+    );
+
+    // Corrective action follow-up linkage to authoritative log_entries
+    const caId = (await pool.query(
+      `INSERT INTO corrective_actions (
+         organization_id, location_id, log_entry_id, staff_id, action_taken, status, follow_up_log_entry_id, closed_by_user_id
+       ) VALUES ($1, $2, $3, $4, 'Re-checked temp', 'RESOLVED', $3, $5)
+       RETURNING id, follow_up_log_entry_id`,
+      [orgId, locId, recRes.logEntryId, staffId, userId]
+    )).rows[0];
+    assert.equal(caId.follow_up_log_entry_id, recRes.logEntryId);
+
+    // Migration atomicity: simulated failed transaction rolls back without partial state
+    const client = await pool.connect();
+    try {
+      await client.query('BEGIN');
+      await client.query('CREATE TABLE tmp_rollback_check (id INT)');
+      await assert.rejects(() => client.query('SELECT * FROM nonexistent_table_trigger_error'));
+      await client.query('ROLLBACK');
+      await assert.rejects(() => client.query('SELECT * FROM tmp_rollback_check'), /does not exist/);
+    } finally {
+      client.release();
+    }
   } finally {
     await closePool();
   }

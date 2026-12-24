@@ -2,6 +2,7 @@
 
 const { getPool, withTransaction } = require('../db/pool');
 const { recordAuditEvent } = require('./auditService');
+const { validateTemplateSchemaV2 } = require('../validators/templateSchemaV2');
 
 const VALID_MEASUREMENT_TYPES = new Set([
   'COOKING',
@@ -19,6 +20,9 @@ const VALID_UNITS = new Set(['C', 'F']);
 function validateTemplateSchema(schema) {
   if (!schema || typeof schema !== 'object') {
     throw Object.assign(new Error('Template schema definition is required.'), { status: 400 });
+  }
+  if (schema.schemaVersion === 2) {
+    return validateTemplateSchemaV2(schema);
   }
 
   const measurementType = String(schema.measurementType || '').toUpperCase();
